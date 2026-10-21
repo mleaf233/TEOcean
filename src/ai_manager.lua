@@ -328,6 +328,7 @@ the tower -> 塔 | the wheel of fortune -> 命运之轮 | the world -> 世界
 Sticker -> 标贴（仅在key包含stack关键字时应用此规则）否则统一应用：Sticker -> 贴纸
 当且仅当"有 1/2 几率" "have #1#/#2# chance" 意思相近的字样出现时译作'几率'否则一律翻译为概率
 如果是某种卡牌名称叫法，应该直接称呼为 XX牌 而不是 XX卡牌
+卡牌 -> 牌：译文里不要出现"卡牌"二字，一律写成"牌"（例如"所有卡牌"->"所有牌"，"这张卡牌"->"这张牌"）
 ]]
 TEO_ai_sys_prompt = sys_prompt
 
@@ -405,11 +406,139 @@ local function strip_runtime_loc_metadata(node)
     return res
 end
 
-local function build_ai_system_prompt(preserve_structure)
-    if preserve_structure then
-        return "You are a professional game localization expert. " .. tree_sys_prompt
+local TERM_MEMORY = {}
+local TERM_INDEX = {}
+local TERM_LIMIT = 60
+local TERM_PROMPT_LIMIT = 20
+local TERM_SAVE_INTERVAL = 5
+local TERMS_LOADED = false
+local TERMS_DIRTY = false
+local TERMS_LAST_SAVE = 0
+
+local function terms_file()
+    if not TEO or not TEO.path then return nil end
+    local lang = TEO_get_cur_language and TEO_get_cur_language() or 'zh_CN'
+    return TEO.path .. 'impl/ai/terms_' .. lang .. '.lua'
+end
+
+local function normalize_term(text)
+    if type(text) ~= 'string' then return nil end
+    local trimmed = text:match('^%s*(.-)%s*$') or text
+    if trimmed == '' or #trimmed > 48 then return nil end
+    if trimmed:find('[\r\n]') then return nil end
+    return trimmed
+end
+
+local function term_has_cjk(text)
+    for i = 1, #text do
+        local b = text:byte(i)
+        if b >= 0xE4 and b <= 0xE9 then return true end
     end
-    return "You are a professional game localization expert. " .. sys_prompt
+    return false
+end
+
+local function load_terms()
+    if TERMS_LOADED then return end
+    TERMS_LOADED = true
+
+    local path = terms_file()
+    if not path or not NFS.getInfo(path) or not TEO_read_loc_file then return end
+
+    local ok, data = pcall(TEO_read_loc_file, path)
+    if not ok or type(data) ~= 'table' then return end
+
+    for _, item in ipairs(data) do
+        if type(item) == 'table' then
+            local src = normalize_term(item.src)
+            local dst = normalize_term(item.dst)
+            if src and dst and src ~= dst and not TERM_INDEX[src] then
+                TERM_INDEX[src] = dst
+                TERM_MEMORY[#TERM_MEMORY + 1] = { src = src, dst = dst }
+            end
+        end
+    end
+end
+
+local function save_terms(force)
+    if not TERMS_DIRTY or not TEO or not TEO.path then return end
+
+    local t = os.time()
+    if not force and (t - TERMS_LAST_SAVE) < TERM_SAVE_INTERVAL then return end
+
+    local root = TEO.path .. 'impl/ai/'
+    if not NFS.getInfo(root) then
+        TEO_fs_call(NFS.createDirectory, root)
+    end
+
+    local path = terms_file()
+    if not path then return end
+
+    local body = TEO_table_to_lua and TEO_table_to_lua(TERM_MEMORY, '') or '{}'
+    local ok = TEO_fs_call(NFS.write, path, 'return ' .. body .. '\n')
+    if ok then
+        TERMS_DIRTY = false
+        TERMS_LAST_SAVE = t
+    end
+end
+
+function TEO_remember_term(src, dst)
+    load_terms()
+
+    local s = normalize_term(src)
+    local d = normalize_term(dst)
+    if not s or not d or s == d then return false end
+    if term_has_cjk(s) then return false end
+    if TERM_INDEX[s] then return false end
+
+    TERM_INDEX[s] = d
+    TERM_MEMORY[#TERM_MEMORY + 1] = { src = s, dst = d }
+
+    if #TERM_MEMORY > TERM_LIMIT then
+        local removed = table.remove(TERM_MEMORY, 1)
+        if removed then TERM_INDEX[removed.src] = nil end
+    end
+
+    TERMS_DIRTY = true
+    save_terms(false)
+    return true
+end
+
+function TEO_save_terms()
+    save_terms(true)
+end
+
+function TEO_get_term_count()
+    load_terms()
+    return #TERM_MEMORY
+end
+
+local function build_term_block(payload_text)
+    load_terms()
+    if #TERM_MEMORY == 0 then return '' end
+
+    local lower = type(payload_text) == 'string' and payload_text:lower() or ''
+    local picked = {}
+
+    for i = #TERM_MEMORY, 1, -1 do
+        local term = TERM_MEMORY[i]
+        if lower == '' or lower:find(term.src:lower(), 1, true) then
+            picked[#picked + 1] = term
+            if #picked >= TERM_PROMPT_LIMIT then break end
+        end
+    end
+
+    if #picked == 0 then return '' end
+
+    local lines = { '', '### 已确定的译名（必须沿用，不要另译）' }
+    for i = #picked, 1, -1 do
+        lines[#lines + 1] = picked[i].src .. ' -> ' .. picked[i].dst
+    end
+    return table.concat(lines, '\n')
+end
+
+local function build_ai_system_prompt(preserve_structure, payload_text)
+    local base = preserve_structure and tree_sys_prompt or sys_prompt
+    return "You are a professional game localization expert. " .. base .. build_term_block(payload_text)
 end
 
 local function format_ai_debug_value(value)
@@ -1293,8 +1422,26 @@ function TEO_apply_ai_override(mod_id, set_key, card_key, translated_content, pr
     return true
 end
 
+local function term_from_value(value)
+    if type(value) == 'string' then return value end
+    if type(value) == 'table' and TEO_collect_text_parts then
+        local parts = {}
+        TEO_collect_text_parts(value, parts)
+        if #parts > 0 then return table.concat(parts, ' ') end
+    end
+    return nil
+end
+
 local function ai_commit_translation(item, parsed)
     AI_CARD_DONE = AI_CARD_DONE + 1
+
+    if type(item.payload) == 'table' and type(parsed) == 'table' then
+        local src_name = term_from_value(item.payload.name)
+        local dst_name = term_from_value(parsed.name)
+        if src_name and dst_name then
+            TEO_remember_term(src_name, dst_name)
+        end
+    end
     if TEO_get_protected_manual_localization then
         local manual_loc, manual_is_tree, manual_source = TEO_get_protected_manual_localization(
             item.mod_id,
@@ -1321,7 +1468,7 @@ ai_send_single = function(item)
     local request_cfg = TEO_get_ai_request_config()
     local request_spec, build_err = TEO_build_ai_request(
         request_cfg,
-        build_ai_system_prompt(item.preserve_structure),
+        build_ai_system_prompt(item.preserve_structure, item.payload_text),
         item.payload_text
     )
     if not request_spec then
@@ -1415,7 +1562,7 @@ local function ai_send_batch(items)
 
     local request_spec, build_err = TEO_build_ai_request(
         batch_cfg,
-        build_ai_system_prompt(true) .. AI_BATCH_SYSTEM_SUFFIX,
+        build_ai_system_prompt(true, json.encode(batch_body)) .. AI_BATCH_SYSTEM_SUFFIX,
         json.encode(batch_body)
     )
     if not request_spec then
@@ -1555,10 +1702,11 @@ function TEO_request_text_batch(texts, on_done, on_error)
     local base_tokens = tonumber(batch_cfg.max_output_tokens) or 2048
     batch_cfg.max_output_tokens = math.min(8192, math.max(base_tokens, #texts * 300))
 
+    local text_payload = json.encode({ cards = texts })
     local request_spec, build_err = TEO_build_ai_request(
         batch_cfg,
-        build_ai_system_prompt(true) .. AI_TEXT_BATCH_SUFFIX,
-        json.encode({ cards = texts })
+        build_ai_system_prompt(true, text_payload) .. AI_TEXT_BATCH_SUFFIX,
+        text_payload
     )
     if not request_spec then
         if on_error then pcall(on_error, tostring(build_err)) end
@@ -1712,16 +1860,15 @@ function TEO_get_ai_cached_mods()
     for _, mod_id in ipairs(mod_dirs) do
         local mod_path = ai_dir .. mod_id
         if NFS.getInfo(mod_path) and NFS.getInfo(mod_path).type == 'directory' then
-            -- 检查是否有缓存文件
             local lang = TEO_get_cur_language and TEO_get_cur_language() or 'zh_CN'
             local cache_file = mod_path .. '/' .. lang .. '.lua'
+            local misc_file = mod_path .. '/misc_' .. lang .. '.lua'
 
+            local card_count = 0
             if NFS.getInfo(cache_file) then
-                -- 读取缓存文件以获取更多信息
                 local data = TEO_read_loc_file and TEO_read_loc_file(cache_file)
-                local card_count = 0
                 if data and data.descriptions then
-                    for set_key, set_data in pairs(data.descriptions) do
+                    for _, set_data in pairs(data.descriptions) do
                         if type(set_data) == 'table' then
                             for _ in pairs(set_data) do
                                 card_count = card_count + 1
@@ -1729,8 +1876,17 @@ function TEO_get_ai_cached_mods()
                         end
                     end
                 end
+            end
 
-                -- 获取mod的名称
+            local misc_count = 0
+            if NFS.getInfo(misc_file) then
+                local data = TEO_read_loc_file and TEO_read_loc_file(misc_file)
+                if type(data) == 'table' then
+                    misc_count = #data
+                end
+            end
+
+            if card_count > 0 or misc_count > 0 then
                 local mod_name = mod_id
                 for _, modInfo in ipairs(SMODS.mod_list or {}) do
                     if modInfo.id == mod_id then
@@ -1742,7 +1898,7 @@ function TEO_get_ai_cached_mods()
                 table.insert(cached_mods, {
                     id = mod_id,
                     name = mod_name,
-                    card_count = card_count,
+                    card_count = card_count + misc_count,
                     cache_file = cache_file
                 })
             end
@@ -1764,23 +1920,42 @@ function TEO_clear_ai_cache_for_mod(mod_id)
     local mod_cache_dir = TEO.path .. 'impl/ai/' .. mod_id .. '/'
     local lang = TEO_get_cur_language and TEO_get_cur_language() or 'zh_CN'
     local cache_file = mod_cache_dir .. lang .. '.lua'
+    local misc_file = mod_cache_dir .. 'misc_' .. lang .. '.lua'
 
     -- 删除内存缓存
     AI_CARD_CACHE[mod_id] = nil
+
+    local misc_cleared = false
+    if TEO_misc_clear_cache then
+        local ok, result = pcall(TEO_misc_clear_cache, mod_id)
+        misc_cleared = ok and result == true
+    end
+
+    local removed = false
 
     -- 删除磁盘缓存文件
     if NFS.getInfo(cache_file) then
         local ok, err = TEO_fs_call(NFS.remove, cache_file)
         if ok then
-            print('[TEOcean AI Cache] 已清除Mod缓存:', mod_id)
-            return true
+            removed = true
         else
             print('[TEOcean AI Cache] 删除Mod缓存失败:', mod_id, err)
-            return false
         end
     end
 
-    return false
+    if NFS.getInfo(misc_file) then
+        local ok, err = TEO_fs_call(NFS.remove, misc_file)
+        if ok then
+            removed = true
+        else
+            print('[TEOcean AI Cache] 删除杂项缓存失败:', mod_id, err)
+        end
+    end
+
+    if removed or misc_cleared then
+        print('[TEOcean AI Cache] 已清除Mod缓存:', mod_id)
+    end
+    return removed or misc_cleared
 end
 
 --- 清除所有AI缓存
@@ -1807,13 +1982,29 @@ function TEO_clear_all_ai_cache()
             -- 删除缓存文件
             local lang = TEO_get_cur_language and TEO_get_cur_language() or 'zh_CN'
             local cache_file = mod_path .. '/' .. lang .. '.lua'
+            local misc_file = mod_path .. '/misc_' .. lang .. '.lua'
+            local had_card = NFS.getInfo(cache_file) ~= nil
+            local had_misc = NFS.getInfo(misc_file) ~= nil
 
-            if NFS.getInfo(cache_file) then
+            if TEO_misc_clear_cache then
+                pcall(TEO_misc_clear_cache, mod_id)
+            end
+
+            if had_card or had_misc then
+                cleared_count = cleared_count + 1
+            end
+
+            if had_card and NFS.getInfo(cache_file) then
                 local ok, err = TEO_fs_call(NFS.remove, cache_file)
-                if ok then
-                    cleared_count = cleared_count + 1
-                else
+                if not ok then
                     print('[TEOcean AI Cache] 删除失败:', cache_file, err)
+                end
+            end
+
+            if had_misc and NFS.getInfo(misc_file) then
+                local ok, err = TEO_fs_call(NFS.remove, misc_file)
+                if not ok then
+                    print('[TEOcean AI Cache] 删除失败:', misc_file, err)
                 end
             end
         end

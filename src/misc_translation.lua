@@ -5,9 +5,10 @@ if not TEO then
 end
 
 local MISC_CHUNK = 12
-local MISC_MAX_ENTRIES = 400
+local MISC_MAX_ENTRIES = 1200
 local MISC_SETTLE = 0.6
 local MISC_CHUNK_TIMEOUT = 200
+local MISC_SWEEP_RUNTIME = true
 
 local MISC_CACHE = {}
 local MISC_JOB = {
@@ -65,7 +66,11 @@ local function load_cache(mod_id)
         if ok and type(loaded) == 'table' then
             for _, item in ipairs(loaded) do
                 if type(item) == 'table' and type(item.path) == 'table' and type(item.text) == 'string' then
-                    store.list[#store.list + 1] = { path = copy_path(item.path), text = item.text }
+                    store.list[#store.list + 1] = {
+                        path = copy_path(item.path),
+                        text = item.text,
+                        src = type(item.src) == 'string' and item.src or nil
+                    }
                     store.index[path_key(item.path)] = true
                 end
             end
@@ -137,6 +142,20 @@ local function get_runtime_value(path)
     return node
 end
 
+local function has_cjk(text)
+    for i = 1, #text do
+        local b = text:byte(i)
+        if b >= 0xE4 and b <= 0xE9 then return true end
+    end
+    return false
+end
+
+local function looks_untranslated(text)
+    if type(text) ~= 'string' or #text < 3 then return false end
+    if has_cjk(text) then return false end
+    return text:find('%a') ~= nil
+end
+
 local function set_runtime_value(path, value)
     if not G or not G.localization then return false end
     local node = G.localization
@@ -164,24 +183,57 @@ local function apply_cached(mod_id)
     return applied
 end
 
-local function build_pending(mod_id)
-    local misc = read_source_misc(mod_id)
-    if not misc then return {} end
+local function collect_runtime_extra(pending, seen)
+    if not MISC_SWEEP_RUNTIME then return end
+
+    local lang = TEO_get_cur_language and TEO_get_cur_language() or ''
+    if not tostring(lang):match('^zh') then return end
+
+    local misc = G and G.localization and G.localization.misc
+    if type(misc) ~= 'table' then return end
 
     local raw = {}
     collect_strings(misc, { 'misc' }, raw)
 
-    local store = load_cache(mod_id)
-    local pending = {}
     for i = 1, #raw do
+        if #pending >= MISC_MAX_ENTRIES then return end
         local entry = raw[i]
-        if not store.index[path_key(entry.path)] then
-            local current = get_runtime_value(entry.path)
-            if current == entry.text or current == nil then
-                pending[#pending + 1] = entry
+        local key = path_key(entry.path)
+        if not seen[key] and looks_untranslated(entry.text) then
+            pending[#pending + 1] = entry
+            seen[key] = true
+        end
+    end
+end
+
+local function build_pending(mod_id)
+    local store = load_cache(mod_id)
+    local seen = {}
+    for key in pairs(store.index) do
+        seen[key] = true
+    end
+
+    local pending = {}
+
+    local misc = read_source_misc(mod_id)
+    if misc then
+        local raw = {}
+        collect_strings(misc, { 'misc' }, raw)
+        for i = 1, #raw do
+            if #pending >= MISC_MAX_ENTRIES then break end
+            local entry = raw[i]
+            local key = path_key(entry.path)
+            if not seen[key] then
+                local current = get_runtime_value(entry.path)
+                if current == entry.text or current == nil then
+                    pending[#pending + 1] = entry
+                    seen[key] = true
+                end
             end
         end
     end
+
+    collect_runtime_extra(pending, seen)
     return pending
 end
 
@@ -197,6 +249,10 @@ finish_job = function()
 
     if finished_mod then
         save_cache(finished_mod)
+    end
+
+    if TEO_save_terms then
+        pcall(TEO_save_terms)
     end
 
     local next_mod = MISC_JOB.next_mod
@@ -233,9 +289,17 @@ run_chunk = function()
             local translated = results[i - from + 1]
             if type(translated) == 'string' and translated ~= '' then
                 set_runtime_value(entry.path, translated)
-                store.list[#store.list + 1] = { path = copy_path(entry.path), text = translated }
+                store.list[#store.list + 1] = {
+                    path = copy_path(entry.path),
+                    text = translated,
+                    src = entry.text
+                }
                 store.index[path_key(entry.path)] = true
                 MISC_JOB.done = MISC_JOB.done + 1
+
+                if TEO_remember_term and #entry.text <= 32 then
+                    TEO_remember_term(entry.text, translated)
+                end
             else
                 MISC_JOB.failed = MISC_JOB.failed + 1
             end
@@ -320,6 +384,34 @@ end
 function TEO_misc_apply_cached(mod_id)
     if not mod_id then return 0 end
     return apply_cached(mod_id)
+end
+
+function TEO_misc_clear_cache(mod_id)
+    if not mod_id then return false end
+
+    local store = load_cache(mod_id)
+    if store then
+        for i = 1, #store.list do
+            local item = store.list[i]
+            if item.src then
+                set_runtime_value(item.path, item.src)
+            end
+        end
+    end
+
+    MISC_CACHE[mod_id] = nil
+
+    if MISC_JOB.running and MISC_JOB.mod_id == mod_id then
+        MISC_JOB.running = false
+        MISC_JOB.entries = nil
+        MISC_JOB.finished_at = now()
+    end
+
+    local path = cache_file(mod_id)
+    if not path or not NFS.getInfo(path) then return false end
+
+    local ok = TEO_fs_call(NFS.remove, path)
+    return ok == true
 end
 
 local last_active_mod = nil
