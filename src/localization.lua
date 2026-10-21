@@ -213,7 +213,7 @@ local function TEO_collect_merged_by_lang(target_mod, mod, langs)
 end
 
 -- 读取目标 mod 的源语言文件（default.lua > en-us.lua > default.json > en-us.json）
-local function TEO_read_orig_source(target_mod)
+function TEO_read_orig_source(target_mod)
     local orig_en = nil
     local loc_dir = target_mod.path .. 'localization/'
     local orig_default_lua = loc_dir .. 'default.lua' -- 优先级最高

@@ -114,6 +114,7 @@ function TEO_build_config_tab(mod)
             end
         },
         { label_key = 'teo_disable_edge_sidebar', fallback = '关闭侧边栏', ref_value = 'disable_edge_sidebar' },
+        { label_key = 'teo_disable_island', fallback = '关闭灵动岛', ref_value = 'disable_dynamic_island' },
         {
             label_key = 'teo_enable_debug',
             fallback = '启用 DEBUG 模式',

@@ -649,6 +649,10 @@ function TEO_init_UI_configs()
     if mod and mod.config and mod.config.disable_edge_sidebar == nil then
         mod.config.disable_edge_sidebar = false
     end
+    -- 初始化"关闭灵动岛"配置项
+    if mod and mod.config and mod.config.disable_dynamic_island == nil then
+        mod.config.disable_dynamic_island = false
+    end
     -- 统一使用 UI 和业务逻辑实际读取的配置键；运行时（内存）模式默认启用。
     if mod and mod.config and mod.config.use_runtime_override == nil then
         mod.config.use_runtime_override = true

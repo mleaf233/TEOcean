@@ -50,6 +50,12 @@ return {
                     "勾选可以彻底关闭侧边栏"
                 }
             },
+            teo_disable_island = {
+                name = "关闭灵动岛",
+                text = {
+                    "勾选可以隐藏顶部的翻译进度条"
+                }
+            },
             teo_enable_debug = {
                 name = "启用DEBUG模式",
                 text = {
@@ -84,6 +90,7 @@ return {
             teo_runtime_override = "在内存中动态翻译",
             teo_enable_ai = "启用AI翻译",
             teo_disable_edge_sidebar = "关闭侧边栏",
+            teo_disable_island = "关闭灵动岛",
             teo_set_api_key = "设置AI翻译",
             teo_api_key_popup_title = "请输入 AI 接口配置",
             teo_api_settings_popup_title = "AI 翻译接口配置",

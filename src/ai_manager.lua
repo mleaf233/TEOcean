@@ -107,6 +107,9 @@ local AI_SLOT_SEQ = 0
 local ai_pump_queue
 
 local AI_MAX_ATTEMPTS = 2
+local AI_COMPLETED = 0
+local AI_FAILED = 0
+local AI_CARD_DONE = 0
 
 local function ai_should_retry(code)
     local numeric = tonumber(code)
@@ -156,6 +159,12 @@ ai_pump_queue = function()
                     return
                 end
 
+                if tonumber(code) == 200 then
+                    AI_COMPLETED = AI_COMPLETED + 1
+                else
+                    AI_FAILED = AI_FAILED + 1
+                end
+
                 local ok, cb_err = pcall(task.callback, code, body, resp_headers)
                 if not ok then
                     print('[TEOcean AI] 响应回调异常:', tostring(cb_err))
@@ -176,17 +185,82 @@ ai_pump_queue = function()
     AI_PUMPING = false
 end
 
-local function ai_enqueue_request(url, options, callback, on_start_failed)
+local function ai_enqueue_request(url, options, callback, on_start_failed, priority)
     if #AI_TASK_QUEUE > 0 or AI_INFLIGHT >= AI_MAX_CONCURRENT then
         ai_release_stalled_slots()
     end
-    AI_TASK_QUEUE[#AI_TASK_QUEUE + 1] = {
+    local task = {
         url = url,
         options = options,
         callback = callback,
-        on_start_failed = on_start_failed
+        on_start_failed = on_start_failed,
+        priority = priority or 0
     }
+    local insert_at = #AI_TASK_QUEUE + 1
+    for i = #AI_TASK_QUEUE, 1, -1 do
+        if (AI_TASK_QUEUE[i].priority or 0) <= task.priority then break end
+        insert_at = i
+    end
+    table.insert(AI_TASK_QUEUE, insert_at, task)
     ai_pump_queue()
+end
+
+-- 攒批：hover 连续扫卡时，把窗口内扫过的卡合并成一次请求
+local AI_BATCH_WINDOW = 2.0
+local AI_BATCH_PROBE = 0.35
+local AI_BATCH_MAX_CARDS = 12
+local AI_BATCH_PENDING = {}
+local AI_BATCH_STARTED = nil
+local AI_BATCH_LAST_ADD = nil
+local ai_batch_flush
+local ai_send_single
+
+local function ai_batch_now()
+    if G and G.TIMERS and G.TIMERS.REAL then return G.TIMERS.REAL end
+    return os.time()
+end
+
+local ai_batch_schedule
+ai_batch_schedule = function(delay)
+    local function tick()
+        local now = ai_batch_now()
+        local elapsed = now - (AI_BATCH_STARTED or now)
+        local quiet = now - (AI_BATCH_LAST_ADD or now)
+        if #AI_BATCH_PENDING >= AI_BATCH_MAX_CARDS or elapsed >= AI_BATCH_WINDOW or quiet >= AI_BATCH_PROBE then
+            ai_batch_flush()
+        else
+            ai_batch_schedule(math.max(0.05, math.min(AI_BATCH_PROBE, AI_BATCH_WINDOW - elapsed)))
+        end
+        return true
+    end
+
+    if G and G.E_MANAGER then
+        G.E_MANAGER:add_event(Event({
+            trigger = 'after',
+            delay = delay,
+            blockable = false,
+            func = tick
+        }))
+    else
+        ai_batch_flush()
+    end
+end
+
+local function ai_batch_add(item)
+    if item.preserve_structure or not item.content then
+        ai_send_single(item)
+        return
+    end
+
+    AI_BATCH_PENDING[#AI_BATCH_PENDING + 1] = item
+    AI_BATCH_LAST_ADD = ai_batch_now()
+    if not AI_BATCH_STARTED then
+        AI_BATCH_STARTED = AI_BATCH_LAST_ADD
+        ai_batch_schedule(AI_BATCH_PROBE)
+    end
+    if #AI_BATCH_PENDING >= AI_BATCH_MAX_CARDS then
+        ai_batch_flush()
+    end
 end
 
 -- 系统提示词 (保持不变)
@@ -219,7 +293,7 @@ loteria_pack -> 乐透包 | zodiac -> 星座 | unique hand -> 不重复的牌型
 Deck -> 牌组 | Blind -> 盲注 | Joker -> 小丑牌 | Ante -> 底注 | Chips -> 筹码 | Mult -> 倍率 | Face Cards -> 人头牌 | Playing Cards -> 游戏牌
 Consumable -> 消耗牌 | Spectral -> 幻灵 | Tarot -> 塔罗牌 | Planet -> 星球牌 | Voucher -> 优惠券 | Booster Pack -> 补充包
 Edition -> 版本 | Foil -> 闪箔 | Holographic -> 镭射 | Polychrome -> 多彩 | Negative -> 负片 | Eternal -> 永恒卡 | Perishable -> 易腐
-Rental -> 租用 | Seal -> 蜡封 | Sticker -> 标贴 | Boss Blind -> Boss盲注 | Small Blind -> 小盲注 | Big Blind -> 大盲注
+Rental -> 租用 | Seal -> 蜡封 | seal -> 蜡封 | Sticker -> 标贴 | Boss Blind -> Boss盲注 | Small Blind -> 小盲注 | Big Blind -> 大盲注
 Hand -> 出牌 | Discard -> 弃牌 | Hand Size -> 手牌上限 | Poker Hand -> 牌型 | Flush -> 同花 | Straight -> 顺子
 Full House -> 葫芦 | Royal Flush -> 皇家同花顺 | Five of a Kind -> 五条 | Flush Five -> 同花五条 | Flush House -> 同花葫芦
 Four of a Kind -> 四条 | Three of a Kind -> 三条 | Two Pair -> 两对 | Pair -> 对子 | High Card -> 高牌
@@ -253,6 +327,7 @@ the tower -> 塔 | the wheel of fortune -> 命运之轮 | the world -> 世界
 特殊规则：
 Sticker -> 标贴（仅在key包含stack关键字时应用此规则）否则统一应用：Sticker -> 贴纸
 当且仅当"有 1/2 几率" "have #1#/#2# chance" 意思相近的字样出现时译作'几率'否则一律翻译为概率
+如果是某种卡牌名称叫法，应该直接称呼为 XX牌 而不是 XX卡牌
 ]]
 TEO_ai_sys_prompt = sys_prompt
 
@@ -365,6 +440,75 @@ local function debug_ai_api_success(card_id, provider, code, body, parsed_data, 
     -- TEO_dbg_print("[TEOcean AI Debug] Extracted content:", format_ai_debug_value(content))
     -- TEO_dbg_print("[TEOcean AI Debug] Parsed translation:",
     --     format_ai_debug_value(strip_runtime_loc_metadata(parsed_content)))
+end
+
+local function build_batch_card_text(source_payload)
+    local name_parts, text_parts = {}, {}
+
+    if type(source_payload) == 'string' then
+        text_parts[1] = source_payload
+    elseif type(source_payload) == 'table' then
+        if source_payload.name ~= nil then
+            TEO_collect_text_parts(source_payload.name, name_parts)
+        end
+        if source_payload.text ~= nil then
+            TEO_collect_text_parts(source_payload.text, text_parts)
+        end
+    end
+
+    local parts = {}
+    if #name_parts > 0 then
+        parts[#parts + 1] = '#NAME#'
+        parts[#parts + 1] = table.concat(name_parts, " ")
+    end
+    if #text_parts > 0 then
+        parts[#parts + 1] = '#DESC#'
+        for i = 1, #text_parts do
+            parts[#parts + 1] = text_parts[i]
+        end
+    end
+
+    if #parts == 0 then return nil end
+    return table.concat(parts, "\n"), #name_parts > 0, #text_parts > 0
+end
+
+local function parse_marked_translation(text, has_name, has_text)
+    if type(text) ~= 'string' or text == "" then return nil end
+
+    local name, lines = nil, {}
+    local section = nil
+    for line in text:gmatch('[^\r\n]+') do
+        local trimmed = line:match('^%s*(.-)%s*$') or line
+        local rest
+        local name_pos = trimmed:find('#NAME#', 1, true)
+        local desc_pos = trimmed:find('#DESC#', 1, true)
+        if name_pos then
+            section = 'name'
+            rest = trimmed:sub(name_pos + 6)
+        elseif desc_pos then
+            section = 'desc'
+            rest = trimmed:sub(desc_pos + 6)
+        else
+            rest = trimmed
+        end
+        rest = rest:match('^%s*(.-)%s*$') or rest
+
+        if rest ~= "" then
+            if section == 'name' then
+                name = name and (name .. " " .. rest) or rest
+            else
+                lines[#lines + 1] = rest
+            end
+        end
+    end
+
+    if has_name and (name == nil or name == "") then return nil end
+    if #lines == 0 and (has_text or not name) then return nil end
+
+    if name and name ~= "" then
+        return { name = name, text = lines }
+    end
+    return lines
 end
 
 local function encode_ai_source_payload(source_payload, preserve_structure)
@@ -1149,6 +1293,308 @@ function TEO_apply_ai_override(mod_id, set_key, card_key, translated_content, pr
     return true
 end
 
+local function ai_commit_translation(item, parsed)
+    AI_CARD_DONE = AI_CARD_DONE + 1
+    if TEO_get_protected_manual_localization then
+        local manual_loc, manual_is_tree, manual_source = TEO_get_protected_manual_localization(
+            item.mod_id,
+            item.set_key,
+            item.card_key,
+            { source_data = item.payload }
+        )
+        if manual_loc then
+            if TEO_dbg_print then
+                TEO_dbg_print("[TEOcean AI Manager] 回调阶段检测到人工翻译，丢弃 AI 结果:", manual_source,
+                    item.mod_id, item.set_key, item.card_key)
+            end
+            TEO_apply_ai_override(item.mod_id, item.set_key, item.card_key, manual_loc, manual_is_tree, item.payload,
+                'manual')
+            return
+        end
+    end
+
+    save_ai_card_cache(item.mod_id, item.set_key, item.card_key, parsed, item.preserve_structure)
+    TEO_apply_ai_override(item.mod_id, item.set_key, item.card_key, parsed, item.preserve_structure, item.payload, 'ai')
+end
+
+ai_send_single = function(item)
+    local request_cfg = TEO_get_ai_request_config()
+    local request_spec, build_err = TEO_build_ai_request(
+        request_cfg,
+        build_ai_system_prompt(item.preserve_structure),
+        item.payload_text
+    )
+    if not request_spec then
+        PENDING_CARD_REQUESTS[item.card_id] = nil
+        print("[TEOcean AI] 构建请求失败:", tostring(build_err), "Card:", tostring(item.card_id))
+        return
+    end
+
+    if TEO_dbg_print then
+        TEO_dbg_print("[TEOcean AI Manager] 发起 API 请求:", item.card_id, request_spec.provider, request_spec.url)
+    end
+
+    ai_enqueue_request(
+        request_spec.url,
+        { method = "POST", headers = request_spec.headers, data = json.encode(request_spec.body) },
+        function(code, body, resp_headers)
+            PENDING_CARD_REQUESTS[item.card_id] = nil
+
+            local ok, content, parse_err, parsed_data = TEO_parse_ai_response(request_spec.provider, code, body)
+            if not ok then
+                print("[TEOcean AI] 请求或解析失败:", tostring(parse_err), "Code:", tostring(code), "Card:",
+                    tostring(item.card_id))
+                if TEO_dbg_print and parsed_data then
+                    TEO_dbg_print("[TEOcean AI] 原始错误响应:", parsed_data)
+                end
+                return
+            end
+
+            local parsed_content = parse_ai_response(content, item.preserve_structure, item.expected_shape)
+            if not parsed_content and not item.preserve_structure then
+                parsed_content = content
+            end
+
+            if item.preserve_structure and not parsed_content then
+                print("[TEOcean AI] 结构化翻译解析失败:", tostring(item.card_id))
+                return
+            end
+
+            if TEO_dbg_print then
+                TEO_dbg_print("[TEO AI Manager] 翻译成功:", item.card_id, request_spec.provider, parsed_content)
+                debug_ai_api_success(item.card_id, request_spec.provider, code, body, parsed_data, content,
+                    parsed_content, item.preserve_structure)
+            end
+
+            ai_commit_translation(item, parsed_content)
+        end,
+        function(err)
+            PENDING_CARD_REQUESTS[item.card_id] = nil
+            print('[TEOcean AI] 请求发起失败:', tostring(err), 'Card:', tostring(item.card_id))
+        end,
+        0
+    )
+end
+
+local AI_BATCH_SYSTEM_SUFFIX = [[
+
+### 批量模式
+本次输入是一个 JSON 对象 {"cards":["...", "..."]}，数组每一项是一张卡牌的原文，格式固定为：
+#NAME#
+<卡牌名称>
+#DESC#
+<描述第一行>
+<描述第二行>
+你必须返回 {"cards":["...", ...]}，数组长度与顺序必须和输入完全一致。
+每一项都要保持与输入完全相同的格式：#NAME# 和 #DESC# 两个标记原样保留，
+#NAME# 下面只放翻译后的卡牌名称（一行），#DESC# 下面按原文逐行放翻译后的描述，
+描述的行数不要增加也不要减少。不要输出对象，也不要输出 content 字段。
+]]
+
+local function ai_decode_batch_list(content)
+    if type(content) ~= 'string' or content == "" then return nil end
+    local clean = content:gsub("^%s*```json", ""):gsub("^%s*```", ""):gsub("```%s*$", ""):gsub("^%s*(.-)%s*$", "%1")
+    local ok, data = pcall(json.decode, clean)
+    if not ok or type(data) ~= 'table' then return nil end
+    if type(data.cards) == 'table' then return data.cards end
+    if #data > 0 then return data end
+    return nil
+end
+
+local function ai_send_batch(items)
+    local request_cfg = TEO_get_ai_request_config()
+    local batch_cfg = {}
+    for k, v in pairs(request_cfg) do batch_cfg[k] = v end
+    local per_card_tokens = tonumber(batch_cfg.max_output_tokens) or 2048
+    batch_cfg.max_output_tokens = math.min(8192, math.max(per_card_tokens, #items * 600))
+
+    local batch_body = { cards = {} }
+    for i = 1, #items do
+        batch_body.cards[i] = items[i].content
+    end
+
+    local request_spec, build_err = TEO_build_ai_request(
+        batch_cfg,
+        build_ai_system_prompt(true) .. AI_BATCH_SYSTEM_SUFFIX,
+        json.encode(batch_body)
+    )
+    if not request_spec then
+        print("[TEOcean AI] 构建批量请求失败:", tostring(build_err))
+        for i = 1, #items do
+            ai_send_single(items[i])
+        end
+        return
+    end
+
+    if TEO_dbg_print then
+        TEO_dbg_print("[TEOcean AI Manager] 发起批量请求:", #items, "张卡", request_spec.provider, request_spec.url)
+    end
+
+    ai_enqueue_request(
+        request_spec.url,
+        { method = "POST", headers = request_spec.headers, data = json.encode(request_spec.body) },
+        function(code, body, resp_headers)
+            local ok, content, parse_err, parsed_data = TEO_parse_ai_response(request_spec.provider, code, body)
+            local list = ok and ai_decode_batch_list(content) or nil
+            local need_fallback = false
+
+            if not ok then
+                print("[TEOcean AI] 批量请求失败:", tostring(parse_err), "Code:", tostring(code), "Cards:", #items)
+                if TEO_dbg_print and parsed_data then
+                    TEO_dbg_print("[TEOcean AI] 原始错误响应:", parsed_data)
+                end
+                need_fallback = tonumber(code) == 200
+            elseif not list or #list ~= #items then
+                print("[TEOcean AI] 批量结果数量不匹配:", tostring(list and #list or 'nil'), "/", tostring(#items))
+                need_fallback = true
+            end
+
+            if need_fallback then
+                for i = 1, #items do
+                    ai_send_single(items[i])
+                end
+                return
+            end
+
+            for i = 1, #items do
+                local item = items[i]
+                local element = list[i]
+                local parsed = nil
+
+                if type(element) == 'string' then
+                    parsed = parse_marked_translation(element, item.has_name, item.has_text)
+                elseif type(element) == 'table' then
+                    if type(element.content) == 'string' then
+                        parsed = parse_marked_translation(element.content, item.has_name, item.has_text)
+                    else
+                        parsed = parse_ai_response(json.encode(element), false, nil)
+                    end
+                end
+
+                if parsed then
+                    PENDING_CARD_REQUESTS[item.card_id] = nil
+                    ai_commit_translation(item, parsed)
+                else
+                    print("[TEOcean AI] 批量结果中单卡解析失败，改为单卡重试:", tostring(item.card_id))
+                    ai_send_single(item)
+                end
+            end
+        end,
+        function(err)
+            print('[TEOcean AI] 批量请求发起失败:', tostring(err), 'Cards:', #items)
+            for i = 1, #items do
+                PENDING_CARD_REQUESTS[items[i].card_id] = nil
+            end
+        end,
+        1
+    )
+end
+
+ai_batch_flush = function()
+    local items = AI_BATCH_PENDING
+    AI_BATCH_PENDING = {}
+    AI_BATCH_STARTED = nil
+    AI_BATCH_LAST_ADD = nil
+    if #items == 0 then return end
+
+    if TEO_dbg_print then
+        TEO_dbg_print("[TEOcean AI Manager] 攒批结束，本次合并", #items, "张卡")
+    end
+
+    if #items == 1 then
+        ai_send_single(items[1])
+    else
+        ai_send_batch(items)
+    end
+end
+
+function TEO_get_ai_queue_stats()
+    return {
+        queued = #AI_TASK_QUEUE,
+        inflight = AI_INFLIGHT,
+        max_concurrent = AI_MAX_CONCURRENT,
+        completed = AI_COMPLETED,
+        failed = AI_FAILED
+    }
+end
+
+function TEO_get_card_activity()
+    local pending = 0
+    for _ in pairs(PENDING_CARD_REQUESTS) do
+        pending = pending + 1
+    end
+    return {
+        pending = pending,
+        batched = #AI_BATCH_PENDING,
+        queued = #AI_TASK_QUEUE,
+        inflight = AI_INFLIGHT,
+        completed = AI_CARD_DONE
+    }
+end
+
+local AI_TEXT_BATCH_SUFFIX = [[
+
+### 批量模式
+输入是一个 JSON 对象 {"cards":["文本1","文本2", ...]}，每一项是一段游戏界面文本，
+例如按钮名、选项名、提示语、计数文本、成就名、卡组名等。
+你必须返回 {"cards":["译文1","译文2", ...]}，数组长度与顺序必须和输入完全一致，
+逐项翻译成简体中文。不要合并、拆分或省略任何一项，不要输出对象，也不要输出 content 字段。
+]]
+
+function TEO_request_text_batch(texts, on_done, on_error)
+    if type(texts) ~= 'table' or #texts == 0 then return false end
+    if not https then return false end
+
+    local request_cfg = TEO_get_ai_request_config()
+    if not (TEO_has_required_ai_config and TEO_has_required_ai_config(request_cfg)) then
+        return false
+    end
+
+    local batch_cfg = {}
+    for k, v in pairs(request_cfg) do batch_cfg[k] = v end
+    local base_tokens = tonumber(batch_cfg.max_output_tokens) or 2048
+    batch_cfg.max_output_tokens = math.min(8192, math.max(base_tokens, #texts * 300))
+
+    local request_spec, build_err = TEO_build_ai_request(
+        batch_cfg,
+        build_ai_system_prompt(true) .. AI_TEXT_BATCH_SUFFIX,
+        json.encode({ cards = texts })
+    )
+    if not request_spec then
+        if on_error then pcall(on_error, tostring(build_err)) end
+        return false
+    end
+
+    if TEO_dbg_print then
+        TEO_dbg_print("[TEOcean AI Manager] 发起文本批量请求:", #texts, "项", request_spec.provider)
+    end
+
+    ai_enqueue_request(
+        request_spec.url,
+        { method = "POST", headers = request_spec.headers, data = json.encode(request_spec.body) },
+        function(code, body, resp_headers)
+            local ok, content, parse_err = TEO_parse_ai_response(request_spec.provider, code, body)
+            local list = ok and ai_decode_batch_list(content) or nil
+            if not list or #list ~= #texts then
+                if on_error then pcall(on_error, tostring(parse_err or 'count mismatch')) end
+                return
+            end
+            for i = 1, #list do
+                if type(list[i]) ~= 'string' or list[i] == '' then
+                    if on_error then pcall(on_error, 'non-string element') end
+                    return
+                end
+            end
+            if on_done then pcall(on_done, list) end
+        end,
+        function(err)
+            if on_error then pcall(on_error, tostring(err)) end
+        end,
+        3
+    )
+    return true
+end
+
 --- 请求 AI 翻译（卡牌级别）
 function TEO_request_ai_translation(source_payload, mod_id, set_key, card_key, preserve_structure, expected_shape,
                                     force_refresh)
@@ -1218,78 +1664,30 @@ function TEO_request_ai_translation(source_payload, mod_id, set_key, card_key, p
         return false
     end
 
-    local request_spec, build_err = TEO_build_ai_request(
-        request_cfg,
-        build_ai_system_prompt(preserve_structure),
-        request_payload
-    )
-    if not request_spec then
-        print("[TEOcean AI] 构建请求失败:", tostring(build_err))
-        return false
-    end
-
     PENDING_CARD_REQUESTS[card_id] = true
     if TEO_dbg_print then
-        TEO_dbg_print("[TEOcean AI Manager] 发起 API 请求:", card_id, request_spec.provider, request_spec.url)
+        TEO_dbg_print("[TEOcean AI Manager] 加入攒批队列:", card_id)
     end
 
-    ai_enqueue_request(
-        request_spec.url,
-        { method = "POST", headers = request_spec.headers, data = json.encode(request_spec.body) },
-        function(code, body, resp_headers)
-            PENDING_CARD_REQUESTS[card_id] = nil
+    local batch_text, has_name, has_text
+    if not preserve_structure then
+        batch_text, has_name, has_text = build_batch_card_text(source_payload)
+    end
 
-            local ok, content, parse_err, parsed_data = TEO_parse_ai_response(request_spec.provider, code, body)
-            if ok then
-                local parsed_content = parse_ai_response(content, preserve_structure,
-                    expected_shape or (preserve_structure and (type(source_payload) == 'table' and source_payload or nil) or nil))
-                if not parsed_content and not preserve_structure then
-                    parsed_content = content
-                end
-                if TEO_dbg_print then
-                    TEO_dbg_print("[TEO AI Manager] 翻译成功:", card_id, request_spec.provider, parsed_content)
-                    debug_ai_api_success(card_id, request_spec.provider, code, body, parsed_data, content, parsed_content,
-                        preserve_structure)
-                end
-
-                if preserve_structure and not parsed_content then
-                    print("[TEOcean AI] 结构化翻译解析失败:", card_id)
-                    return
-                end
-
-                if TEO_get_protected_manual_localization then
-                    local manual_loc, manual_is_tree, manual_source = TEO_get_protected_manual_localization(
-                        mod_id,
-                        set_key,
-                        card_key,
-                        { source_data = source_payload }
-                    )
-                    if manual_loc then
-                        if TEO_dbg_print then
-                            TEO_dbg_print("[TEOcean AI Manager] 回调阶段检测到人工翻译，丢弃 AI 结果:", manual_source,
-                                mod_id, set_key, card_key)
-                        end
-                        TEO_apply_ai_override(mod_id, set_key, card_key, manual_loc, manual_is_tree, source_payload,
-                            'manual')
-                        return
-                    end
-                end
-
-                -- 持久化到卡牌级缓存
-                save_ai_card_cache(mod_id, set_key, card_key, parsed_content, preserve_structure)
-                TEO_apply_ai_override(mod_id, set_key, card_key, parsed_content, preserve_structure, source_payload, 'ai')
-            else
-                print("[TEOcean AI] 请求或解析失败:", tostring(parse_err), "Code:", tostring(code), "Card:", card_id)
-                if TEO_dbg_print and parsed_data then
-                    TEO_dbg_print("[TEOcean AI] 原始错误响应:", parsed_data)
-                end
-            end
-        end,
-        function(err)
-            PENDING_CARD_REQUESTS[card_id] = nil
-            print('[TEOcean AI] 请求发起失败:', tostring(err), 'Card:', card_id)
-        end
-    )
+    ai_batch_add({
+        card_id = card_id,
+        mod_id = mod_id,
+        set_key = set_key,
+        card_key = card_key,
+        payload = source_payload,
+        payload_text = request_payload,
+        content = batch_text,
+        has_name = has_name,
+        has_text = has_text,
+        preserve_structure = preserve_structure,
+        expected_shape = expected_shape or
+            (preserve_structure and (type(source_payload) == 'table' and source_payload or nil) or nil),
+    })
     return true
 end
 
