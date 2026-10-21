@@ -63,7 +63,7 @@ try {
 
         # 合并后的正则表达式
         (-not $IsExcludedRelativePath) -and
-        ($_.FullName -inotmatch "[\\/]((Libs|smods|game|\.venv|\.git|\.idea|\.reasonix|\.agents)[\\/]?|release\.ps1$|copy_log\.txt$)")
+        ($_.FullName -inotmatch "[\\/]((Libs|smods|game|\.venv|\.git|\.idea|\.reasonix|\.agents|\.workbuddy-ai)[\\/]?|release\.ps1$|copy_log\.txt$)")
     }
 
     foreach ($Item in $Items) {
@@ -84,7 +84,7 @@ try {
         }
     }
 
-    Write-Log "✅ 复制完成（已排除 Libs、smods、game、.venv、.git、.idea、.reasonix、.agents、impl/upstream、impl/backup、impl/todo、release.ps1 和 copy_log.txt）"
+    Write-Log "✅ 复制完成（已排除 Libs、smods、game、.venv、.git、.idea、.reasonix、.agents、workbuddy、impl/upstream、impl/backup、impl/todo、release.ps1 和 copy_log.txt）"
 }
 catch {
     Write-Log "❌ 复制失败: $($_.Exception.Message)"
