@@ -48,6 +48,21 @@ local function now()
     return G and G.TIMERS and G.TIMERS.REAL or os.time()
 end
 
+local function L(key, fallback)
+    if not localize then return fallback end
+    local text = localize(key)
+    if type(text) ~= 'string' or text == '' or text == key then
+        return fallback
+    end
+    return text
+end
+
+local function fmt(template, ...)
+    local ok, out = pcall(string.format, template, ...)
+    if ok then return out end
+    return template
+end
+
 local function island_visible()
     local mod = TEO_get_mod and TEO_get_mod() or (SMODS and SMODS.current_mod)
     if not mod or not mod.config then return false end
@@ -241,16 +256,17 @@ end
 local function compact_labels(phase, progress, stats, card)
     if phase == 'running' then
         local counter = progress.total > 0 and ('%d/%d'):format(progress.done, progress.total) or ''
-        return '后台翻译', counter
+        return L('teo_island_running', '后台翻译'), counter
     end
     if phase == 'card' then
-        return '卡牌翻译', ('%d 张'):format(card and card.pending or 0)
+        return L('teo_island_cards', '卡牌翻译'),
+            fmt(L('teo_island_cards_count', '%d 张'), card and card.pending or 0)
     end
     if phase == 'done' then
-        return '翻译完成', ('%d/%d'):format(progress.done, progress.total)
+        return L('teo_island_done', '翻译完成'), ('%d/%d'):format(progress.done, progress.total)
     end
     local queued = stats and (stats.queued + stats.inflight) or 0
-    return '翻译就绪', ('队列 %d'):format(queued)
+    return L('teo_island_idle', '翻译就绪'), fmt(L('teo_island_queue', '队列 %d'), queued)
 end
 
 local function draw_compact(x, y, w, h, alpha, progress, stats, card, phase)
@@ -268,22 +284,22 @@ end
 local function expanded_detail(phase, progress, stats, card)
     local parts = {}
     if phase == 'card' and card then
-        parts[#parts + 1] = ('会话已译 %d 张'):format(card.completed)
+        parts[#parts + 1] = fmt(L('teo_island_session', '会话已译 %d 张'), card.completed)
         if stats then
-            parts[#parts + 1] = ('并发 %d/%d'):format(stats.inflight, stats.max_concurrent)
-            parts[#parts + 1] = ('队列 %d'):format(stats.queued)
+            parts[#parts + 1] = fmt(L('teo_island_concurrency', '并发 %d/%d'), stats.inflight, stats.max_concurrent)
+            parts[#parts + 1] = fmt(L('teo_island_queue', '队列 %d'), stats.queued)
         end
         return table.concat(parts, '   ·   ')
     end
 
     if stats then
-        parts[#parts + 1] = ('队列 %d'):format(stats.queued + stats.inflight)
-        parts[#parts + 1] = ('并发 %d/%d'):format(stats.inflight, stats.max_concurrent)
-        parts[#parts + 1] = ('累计请求 %d'):format(stats.completed + stats.failed)
+        parts[#parts + 1] = fmt(L('teo_island_queue', '队列 %d'), stats.queued + stats.inflight)
+        parts[#parts + 1] = fmt(L('teo_island_concurrency', '并发 %d/%d'), stats.inflight, stats.max_concurrent)
+        parts[#parts + 1] = fmt(L('teo_island_requests', '累计请求 %d'), stats.completed + stats.failed)
     end
     if phase ~= 'idle' and progress then
         if progress.failed > 0 then
-            parts[#parts + 1] = ('失败 %d'):format(progress.failed)
+            parts[#parts + 1] = fmt(L('teo_island_failed', '失败 %d'), progress.failed)
         end
         if progress.last_error and progress.failed > 0 then
             parts[#parts + 1] = tostring(progress.last_error):sub(1, 26)
@@ -297,20 +313,20 @@ local function draw_expanded(x, y, w, h, alpha, progress, stats, card, phase)
     local title, subtitle, counter
 
     if phase == 'running' then
-        title = '后台翻译'
+        title = L('teo_island_running', '后台翻译')
         subtitle = '· ' .. tostring(progress.mod_id or '')
         counter = ('%d/%d'):format(progress.done, progress.total)
     elseif phase == 'card' then
-        title = '卡牌翻译'
-        subtitle = '· ' .. tostring((card and card.pending) or 0) .. ' 张进行中'
+        title = L('teo_island_cards', '卡牌翻译')
+        subtitle = '· ' .. fmt(L('teo_island_cards_active', '%d 张进行中'), (card and card.pending) or 0)
         counter = ''
     elseif phase == 'done' then
-        title = '翻译完成'
+        title = L('teo_island_done', '翻译完成')
         subtitle = '· ' .. tostring(progress.mod_id or '')
         counter = ('%d/%d'):format(progress.done, progress.total)
     else
-        title = '翻译就绪'
-        subtitle = '· 空闲'
+        title = L('teo_island_idle', '翻译就绪')
+        subtitle = '· ' .. L('teo_island_free', '空闲')
         counter = ''
     end
 
