@@ -9,6 +9,40 @@ local function action_button(button, label, colour)
     })
 end
 
+local function build_ai_alert(mod)
+    local incomplete = not TEO_has_required_ai_config(mod.config)
+    local triggered = TEO._ai_config_incomplete_warn
+    TEO._ai_config_incomplete_warn = nil
+
+    if not (incomplete and (mod.config.enable_ai_translation or triggered)) then
+        return nil
+    end
+
+    local lines
+    if mod.config.enable_ai_translation then
+        lines = {
+            TEO_UI.L('teo_ai_alert_enabled_line1', 'AI 翻译已开启，但接口配置不完整'),
+            TEO_UI.L('teo_ai_alert_enabled_line2', '缺少 URL / 模型 / API Key 时不会发起请求'),
+        }
+    else
+        lines = {
+            TEO_UI.L('teo_ai_alert_cancel_line1', '已取消开启：接口配置不完整'),
+            TEO_UI.L('teo_ai_alert_cancel_line2', '先配置好接口，再回来打开这个开关'),
+        }
+    end
+
+    return TEO_UI.alert({
+        kind = 'warn',
+        lines = lines,
+        action = {
+            label = TEO_UI.L('teo_ai_alert_action', '去设置'),
+            button = 'TEOcean_ask_api_key',
+        },
+        minw = 9.4,
+        padding = 0.08,
+    })
+end
+
 local function option_row(mod, option)
     local callback = option.callback or function()
         TEO_save_configs()
@@ -108,6 +142,7 @@ function TEO_build_config_tab(mod)
                 else
                     mod.config.enable_ai_translation = false
                     TEO_save_configs()
+                    TEO._ai_config_incomplete_warn = true
                     print('[TEOcean] AI 配置不完整（需要 URL / Model，第三方接口还需要 API Key），跳转至设置页面')
                     G.FUNCS.TEOcean_ask_api_key()
                 end
@@ -157,39 +192,46 @@ function TEO_build_config_tab(mod)
         }
     end
 
-    return {
-        n = G.UIT.ROOT,
-        config = { align = 'cm', padding = 0.05, emboss = 0.05, r = 0.1, colour = G.C.BLACK, minw = 10 },
+    local tab_nodes = {}
+    local ai_alert = build_ai_alert(mod)
+    if ai_alert then
+        tab_nodes[#tab_nodes + 1] = ai_alert
+        tab_nodes[#tab_nodes + 1] = { n = G.UIT.R, config = { minh = 0.05 } }
+    end
+
+    tab_nodes[#tab_nodes + 1] = {
+        n = G.UIT.R,
+        config = { align = 'cm', padding = 0.05, emboss = 0.05, r = 0.1, colour = HEX('3E4C59'), minh = 3.2 },
         nodes = {
             {
                 n = G.UIT.R,
-                config = { align = 'cm', padding = 0.05, emboss = 0.05, r = 0.1, colour = HEX('3E4C59'), minh = 3.2 },
-                nodes = {
-                    {
-                        n = G.UIT.R,
-                        config = { align = 'cm', minh = 0.1, padding = 0.05 },
-                        nodes = { { n = G.UIT.T, config = { text = localize('teo_actions') or 'Actions', colour = G.C.WHITE, scale = 0.5 } } }
-                    },
-                    build_actions(mod)
-                }
+                config = { align = 'cm', minh = 0.1, padding = 0.05 },
+                nodes = { { n = G.UIT.T, config = { text = localize('teo_actions') or 'Actions', colour = G.C.WHITE, scale = 0.5 } } }
             },
-            { n = G.UIT.R, config = { minh = 0.05 } },
+            build_actions(mod)
+        }
+    }
+    tab_nodes[#tab_nodes + 1] = { n = G.UIT.R, config = { minh = 0.05 } }
+    tab_nodes[#tab_nodes + 1] = {
+        n = G.UIT.R,
+        config = { align = 'cm', padding = 0.05, emboss = 0.05, r = 0.1, colour = HEX('3E4C59') },
+        nodes = {
             {
                 n = G.UIT.R,
-                config = { align = 'cm', padding = 0.05, emboss = 0.05, r = 0.1, colour = HEX('3E4C59') },
-                nodes = {
-                    {
-                        n = G.UIT.R,
-                        config = { align = 'cm', minh = 1, padding = 0.1 },
-                        nodes = { { n = G.UIT.T, config = { text = localize('teo_optional_config') or 'Optional Config', colour = G.C.WHITE, scale = 0.5 } } }
-                    },
-                    {
-                        n = G.UIT.R,
-                        config = { align = 'cm', padding = 0.05, emboss = 0.05, r = 0.1, colour = HEX('586E82'), minw = 8.5 },
-                        nodes = option_rows
-                    }
-                }
+                config = { align = 'cm', minh = 1, padding = 0.1 },
+                nodes = { { n = G.UIT.T, config = { text = localize('teo_optional_config') or 'Optional Config', colour = G.C.WHITE, scale = 0.5 } } }
+            },
+            {
+                n = G.UIT.R,
+                config = { align = 'cm', padding = 0.05, emboss = 0.05, r = 0.1, colour = HEX('586E82'), minw = 8.5 },
+                nodes = option_rows
             }
         }
+    }
+
+    return {
+        n = G.UIT.ROOT,
+        config = { align = 'cm', padding = 0.05, emboss = 0.05, r = 0.1, colour = G.C.BLACK, minw = 10 },
+        nodes = tab_nodes
     }
 end

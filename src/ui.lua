@@ -376,12 +376,75 @@ end
 TEO_patch_mobile_text_input()
 
 
+TEO_MODS_SEARCH = TEO_MODS_SEARCH or { query = "", applied = "" }
+
+local recalculateModsList
+
 function G.FUNCS.update_teo_mod_list(args)
     if not args or not args.cycle_config then return end
     local dynamic_manager = TEO_get_dynamic_ui_manager()
     TEO_call_dynamic_update(dynamic_manager, {
         ["teo_mods_list"] = TEO.GUI.dynamicModListContent(args.cycle_config.current_option)
     })
+end
+
+function G.FUNCS.update_teo_mods_pager(args)
+    local currentPage, pageOptions, showingList = recalculateModsList()
+    local nodes = {}
+    if showingList and #pageOptions > 1 and SMODS and SMODS.GUI and SMODS.GUI.createOptionSelector then
+        nodes[1] = SMODS.GUI.createOptionSelector({
+            label = "",
+            scale = 0.8,
+            options = pageOptions,
+            opt_callback = 'update_teo_mod_list',
+            no_pips = true,
+            current_option = currentPage,
+        })
+    end
+    TEO_call_dynamic_update(TEO_get_dynamic_ui_manager(), {
+        ["teo_mods_pager"] = {
+            n = G.UIT.R,
+            config = { align = "cm", padding = 0.05 },
+            nodes = nodes
+        }
+    })
+end
+
+local function TEO_refresh_mods_list()
+    if not (G and G.OVERLAY_MENU) then return end
+    local area = G.OVERLAY_MENU.get_UIE_by_ID and G.OVERLAY_MENU:get_UIE_by_ID('teo_mods_list')
+    if not area then return end
+    TEO.LAST_VIEWED_MODS_PAGE = 1
+    TEO_call_dynamic_update(TEO_get_dynamic_ui_manager(), {
+        ["teo_mods_list"] = TEO.GUI.dynamicModListContent(1)
+    })
+    if G.FUNCS.update_teo_mods_pager then
+        G.FUNCS.update_teo_mods_pager({})
+    end
+end
+
+local function TEO_mods_search_poll()
+    if (TEO_MODS_SEARCH.query or "") == (TEO_MODS_SEARCH.applied or "") then return end
+    TEO_MODS_SEARCH.applied = TEO_MODS_SEARCH.query or ""
+    TEO_refresh_mods_list()
+end
+
+if Game and Game.update and not TEO._mods_search_hooked then
+    TEO._mods_search_hooked = true
+    local original_game_update = Game.update
+    Game.update = function(self, dt)
+        local result = original_game_update(self, dt)
+        if (TEO_MODS_SEARCH.query or "") ~= (TEO_MODS_SEARCH.applied or "") then
+            local ok, err = pcall(TEO_mods_search_poll)
+            if not ok then
+                TEO_MODS_SEARCH.applied = TEO_MODS_SEARCH.query or ""
+                if TEO_dbg_print then
+                    TEO_dbg_print('[TEOcean] mods search refresh failed:', tostring(err))
+                end
+            end
+        end
+        return result
+    end
 end
 
 function G.FUNCS.openAdaptedModsDirectory(options)
@@ -398,6 +461,14 @@ local function createTextColNode(text, scale, colour, node)
     }
 end
 
+local function TEO_mods_match_query(modInfo)
+    local query = (TEO_MODS_SEARCH.query or ""):lower()
+    if query == "" then return true end
+    local name = tostring(modInfo.name or ""):lower()
+    local id = tostring(modInfo.id or ""):lower()
+    return name:find(query, 1, true) ~= nil or id:find(query, 1, true) ~= nil
+end
+
 -- 获取已适配并已安装的Mod列表
 local function get_adapted_mods_list()
     local adapted_mods = {}
@@ -405,7 +476,7 @@ local function get_adapted_mods_list()
         if (modInfo and modInfo.id and modInfo.path) then
             -- 检查是否在 impl/mods/<modid>/ 下存在对应文件夹
             local impl_mod_dir = TEO.path .. 'impl/mods/' .. modInfo.id .. '/'
-            if NFS.getInfo(impl_mod_dir) then
+            if NFS.getInfo(impl_mod_dir) and TEO_mods_match_query(modInfo) then
                 table.insert(adapted_mods, modInfo)
             end
         end
@@ -414,7 +485,10 @@ local function get_adapted_mods_list()
 end
 
 
-local function recalculateModsList(page)
+function recalculateModsList(page)
+    if (TEO_MODS_SEARCH.query or "") ~= "" then
+        page = 1
+    end
     page = page or TEO.LAST_VIEWED_MODS_PAGE or 1
     TEO.LAST_VIEWED_MODS_PAGE = page
     local adapted_mods = get_adapted_mods_list()
@@ -422,7 +496,7 @@ local function recalculateModsList(page)
     local modsColPerRow = 3
     local startIndex = (page - 1) * modsRowPerPage * modsColPerRow + 1
     local endIndex = startIndex + modsRowPerPage * modsColPerRow - 1
-    local totalPages = math.ceil(#adapted_mods / (modsRowPerPage * modsColPerRow))
+    local totalPages = math.max(1, math.ceil(#adapted_mods / (modsRowPerPage * modsColPerRow)))
     local currentPage = localize('k_page') .. ' ' .. page .. "/" .. totalPages
     local pageOptions = {}
     for i = 1, totalPages do
@@ -688,24 +762,32 @@ function TEO.GUI.dynamicModListContent(page)
 
     -- If no mods are loaded, show a default message
     if showingList == false then
-        table.insert(modNodes, {
-            n = G.UIT.R,
-            config = {
-                padding = 0,
-                align = "cm"
-            },
-            nodes = {
-                {
-                    n = G.UIT.T,
-                    config = {
-                        text = localize('b_no_mods'),
-                        shadow = true,
-                        scale = scale * 0.5,
-                        colour = G.C.UI.TEXT_DARK
-                    }
-                }
-            }
-        })
+        local query = TEO_MODS_SEARCH.query or ""
+        if query ~= "" then
+            modNodes[#modNodes + 1] = TEO_UI.empty({
+                glyph = '?',
+                title = TEO_UI.L('teo_mods_search_empty', '没有匹配的模组'),
+                lines = {
+                    (TEO_UI.L('teo_mods_search_empty_hint', '没有找到包含「%s」的模组')):format(query),
+                    TEO_UI.L('teo_mods_search_empty_hint2', '删掉搜索词即可看全部'),
+                },
+                padding = 0.4,
+            })
+        else
+            modNodes[#modNodes + 1] = TEO_UI.empty({
+                glyph = '+',
+                title = TEO_UI.L('teo_mods_empty_title', '还没有适配的模组'),
+                lines = {
+                    TEO_UI.L('teo_mods_empty_hint1', '把汉化文件放进 impl/mods/<模组ID>/'),
+                    TEO_UI.L('teo_mods_empty_hint2', '重新打开这个页面就能识别到'),
+                },
+                action = {
+                    label = TEO_UI.L('teo_open_mods_dir', '打开目录'),
+                    button = 'openAdaptedModsDirectory',
+                },
+                padding = 0.4,
+            })
+        end
     else
         local modCount = 0
         local id = 0
@@ -759,7 +841,7 @@ end
 -- copy from smods GUI
 function TEO.GUI.staticModListContent()
     local scale = 0.75
-    local currentPage, pageOptions, showingList = recalculateModsList()
+    recalculateModsList()
     return {
         n = G.UIT.R,
         config = {
@@ -801,26 +883,22 @@ function TEO.GUI.staticModListContent()
                                 }
                             },
 
-                            -- add some empty rows for spacing
+                            -- search row
                             {
                                 n = G.UIT.R,
                                 config = { align = "cm", padding = 0.05 },
-                                nodes = {}
-                            },
-                            {
-                                n = G.UIT.R,
-                                config = { align = "cm", padding = 0.05 },
-                                nodes = {}
-                            },
-                            {
-                                n = G.UIT.R,
-                                config = { align = "cm", padding = 0.05 },
-                                nodes = {}
-                            },
-                            {
-                                n = G.UIT.R,
-                                config = { align = "cm", padding = 0.05 },
-                                nodes = {}
+                                nodes = {
+                                    create_text_input({
+                                        id = 'teo_mods_search_input',
+                                        ref_table = TEO_MODS_SEARCH,
+                                        ref_value = 'query',
+                                        max_length = 40,
+                                        prompt_text = TEO_UI.L('teo_mods_search_placeholder', '搜索模组名'),
+                                        w = 9,
+                                        h = 0.55,
+                                        text_scale = 0.38,
+                                    }),
+                                }
                             },
 
                             -- dynamic content rendered in this row container
@@ -838,25 +916,14 @@ function TEO.GUI.staticModListContent()
                                 }
                             },
 
-                            -- another empty row for spacing
+                            -- page selector, rebuilt whenever the result set changes
                             {
                                 n = G.UIT.R,
-                                config = { align = "cm", padding = 0.8 },
-                                nodes = {}
-                            },
-                            -- page selector
-                            -- does not appear when list of mods is empty
-                            showingList and
-                            SMODS.GUI.createOptionSelector({
-                                label = "",
-                                scale = 0.8,
-                                options = pageOptions,
-                                opt_callback = 'update_teo_mod_list',
-                                no_pips = true,
-                                current_option = (
-                                    currentPage
-                                )
-                            }) or nil
+                                config = { align = "cm", padding = 0.05, minh = 0.9, minw = 5 },
+                                nodes = {
+                                    { n = G.UIT.O, config = { align = "cm", id = 'teo_mods_pager', object = Moveable() } },
+                                }
+                            }
                         }
                     },
                 }
@@ -887,6 +954,7 @@ function TEO_create_UIBox_mods_button()
                                     local tab_args = {
                                         updateFunctions = {
                                             teo_mods_list = G.FUNCS.update_teo_mod_list,
+                                            teo_mods_pager = G.FUNCS.update_teo_mods_pager,
                                         },
                                         staticPageDefinition = TEO.GUI.staticModListContent()
                                     }
@@ -1043,17 +1111,90 @@ G.FUNCS.TEOcean_api_preset_selected = function(e)
     if apply_func then apply_func() end
 end
 
+local function TEO_select_index_model(model)
+    local mod = TEO_get_mod()
+    if not (mod and mod.config) then return end
+
+    local cfg = TEO._api_key_display_config
+    if cfg then
+        cfg.api_model = model
+        TEO._api_form_dirty = true
+    else
+        mod.config.api_model = model
+        mod.config.api_format = "index"
+        TEO_save_configs()
+    end
+
+    TEO_set_mobile_text_input(false)
+    G.E_MANAGER:add_event(Event({
+        timer = "REAL",
+        blockable = false,
+        blocking = false,
+        trigger = "immediate",
+        func = function()
+            G.FUNCS.TEOcean_ask_api_key()
+            return true
+        end
+    }))
+end
+
 G.FUNCS.TEOcean_api_model_2b = function()
-    TEO_apply_api_preset(nil, "Index-Translate-2B", "index")
+    TEO_select_index_model("Index-Translate-2B")
 end
 
 G.FUNCS.TEOcean_api_model_9b = function()
-    TEO_apply_api_preset(nil, "Index-Translate-9B", "index")
+    TEO_select_index_model("Index-Translate-9B")
 end
 
 G.FUNCS.TEOcean_api_model_35b = function()
-    TEO_apply_api_preset(nil, "Index-Translate-35B-A3B", "index")
+    TEO_select_index_model("Index-Translate-35B-A3B")
 end
+
+local function TEO_validate_api_form(cfg, provider_key)
+    cfg = cfg or {}
+    local errors = {}
+    local function trim(value)
+        if TEO_trim_string then return TEO_trim_string(value or "") end
+        return tostring(value or ""):match("^%s*(.-)%s*$")
+    end
+
+    local url = trim(cfg.api_url)
+    local model = trim(cfg.api_model)
+    local key = trim(cfg.api_key)
+
+    if url == "" then
+        errors.api_url = TEO_UI.L('teo_form_err_url_empty', '请填写 API URL')
+    elseif not (url:match("^https://") or url:match("^http://")) then
+        errors.api_url = TEO_UI.L('teo_form_err_url_scheme', 'URL 需要以 http:// 或 https:// 开头')
+    end
+
+    if model == "" then
+        errors.api_model = TEO_UI.L('teo_form_err_model_empty', '请填写模型名称')
+    end
+
+    if provider_key ~= "index" and key == "" then
+        errors.api_key = TEO_UI.L('teo_form_err_key_empty', '当前接口需要 API Key')
+    end
+
+    return errors
+end
+
+local function TEO_clear_api_form_field(field)
+    local cfg = TEO._api_key_display_config
+    if not (cfg and field) then return end
+    cfg[field] = ""
+    if field == "api_key" then
+        cfg._original_api_key = ""
+    end
+    TEO._api_form_dirty = true
+    TEO_set_mobile_text_input(false)
+    G.FUNCS.TEOcean_ask_api_key()
+end
+
+G.FUNCS.TEOcean_clear_field_api_url = function() TEO_clear_api_form_field("api_url") end
+G.FUNCS.TEOcean_clear_field_api_model = function() TEO_clear_api_form_field("api_model") end
+G.FUNCS.TEOcean_clear_field_api_key = function() TEO_clear_api_form_field("api_key") end
+G.FUNCS.TEOcean_clear_field_api_glossary = function() TEO_clear_api_form_field("api_glossary") end
 
 G.FUNCS.TEOcean_ask_api_key = function()
     TEO_patch_backspace_repeat()
@@ -1062,31 +1203,34 @@ G.FUNCS.TEOcean_ask_api_key = function()
     else
         TEO_set_mobile_text_input(false)
     end
+    local pending_errors = TEO._api_form_errors
+    TEO._api_form_errors = nil
+
     local mod = TEO_get_mod()
     mod.config.api_url = mod.config.api_url or ""
     mod.config.api_model = mod.config.api_model or ""
     mod.config.api_key = mod.config.api_key or ""
     mod.config.api_glossary = mod.config.api_glossary or ""
 
-    TEO._api_key_display_config = {
-        api_url = mod.config.api_url,
-        api_model = mod.config.api_model,
-        api_key = mod.config.api_key ~= "" and string.rep("*", #mod.config.api_key) or "",
-        api_glossary = mod.config.api_glossary,
-        _original_api_key = mod.config.api_key
-    }
+    if not (TEO._api_form_dirty and TEO._api_key_display_config) then
+        TEO._api_key_display_config = {
+            api_url = mod.config.api_url,
+            api_model = mod.config.api_model,
+            api_key = mod.config.api_key ~= "" and string.rep("*", #mod.config.api_key) or "",
+            api_glossary = mod.config.api_glossary,
+            _original_api_key = mod.config.api_key
+        }
+    end
+    TEO._api_form_dirty = nil
 
+    local display_cfg = TEO._api_key_display_config
     local provider = TEO_detect_ai_provider and
-        TEO_detect_ai_provider(mod.config.api_url, mod.config.api_format or "auto") or "openai"
+        TEO_detect_ai_provider(display_cfg.api_url, mod.config.api_format or "auto") or "openai"
     local provider_key = (TEO_get_ai_provider_key and TEO_get_ai_provider_key(provider)) or provider
     local is_index = provider_key == "index"
 
     local function row(nodes, padding)
         return { n = G.UIT.R, config = { align = 'cm', padding = padding or 0.05 }, nodes = nodes }
-    end
-
-    local function col(nodes, config)
-        return { n = G.UIT.C, config = config or { align = 'cm', padding = 0.05 }, nodes = nodes }
     end
 
     local function text_node(text, scale, colour, shadow)
@@ -1106,45 +1250,61 @@ G.FUNCS.TEOcean_ask_api_key = function()
         })
     end
 
-    local function field_label(text)
-        return row({ text_node(text) }, 0.02)
-    end
+    local FIELD_LABEL_W = 2.6
 
     local function field_input(id, ref_value, max_length, placeholder)
-        return row({
-            create_text_input({
-                id = id,
-                ref_table = TEO._api_key_display_config,
-                ref_value = ref_value,
-                max_length = max_length,
-                prompt_text = placeholder,
-                extended_corpus = true,
-                w = 9,
-                h = 0.8,
-            })
-        }, 0.03)
+        return create_text_input({
+            id = id,
+            ref_table = TEO._api_key_display_config,
+            ref_value = ref_value,
+            max_length = max_length,
+            prompt_text = placeholder,
+            extended_corpus = true,
+            w = 8,
+            h = 0.8,
+        })
+    end
+
+    local function field_row(label_text, input_node, error_text, clear_func)
+        return TEO_UI.form_item({
+            label = label_text,
+            input = input_node,
+            error = error_text,
+            trailing = clear_func and TEO_UI.clear_button(clear_func) or nil,
+            label_w = FIELD_LABEL_W,
+        })
     end
 
     local key_label = is_index
         and (localize('teo_api_key_label_optional') or "API Key（免费接口可留空）")
         or (localize('teo_api_key_label') or "API Key")
 
-    local fields_column = col({
-        field_label(localize('teo_api_url_label') or "API URL"),
-        field_input("teo_cfg_url_input", "api_url", 220,
-            localize('teo_api_url_placeholder') or "https://api.example.com/v1/chat/completions"),
-        field_label(localize('teo_api_model_label') or "Model"),
-        field_input("teo_cfg_model_input", "api_model", 120,
-            localize('teo_api_model_placeholder') or "Index-Translate-35B-A3B"),
-        field_label(key_label),
-        field_input("teo_cfg_key_input", "api_key", 120,
-            localize('teo_api_key_placeholder') or "sk-..."),
-        field_label(localize('teo_api_glossary_label') or "术语表（可选）"),
-        field_input("teo_cfg_glossary_input", "api_glossary", 300,
-            localize('teo_api_glossary_placeholder') or "碳纤维:carbon fiber, 抗裂缝:crack resistance"),
-    }, { align = 'cm', padding = 0.05 })
+    local form_errors = pending_errors or {}
 
-    local url_lower = (mod.config.api_url or ""):lower()
+    local field_nodes = {
+        field_row(localize('teo_api_url_label') or "API URL",
+            field_input("teo_cfg_url_input", "api_url", 220,
+                localize('teo_api_url_placeholder') or "https://api.example.com/v1/chat/completions"),
+            form_errors.api_url,
+            "TEOcean_clear_field_api_url"),
+        field_row(localize('teo_api_model_label') or "Model",
+            field_input("teo_cfg_model_input", "api_model", 120,
+                localize('teo_api_model_placeholder') or "Index-Translate-35B-A3B"),
+            form_errors.api_model,
+            "TEOcean_clear_field_api_model"),
+        field_row(key_label,
+            field_input("teo_cfg_key_input", "api_key", 120,
+                localize('teo_api_key_placeholder') or "sk-..."),
+            form_errors.api_key,
+            "TEOcean_clear_field_api_key"),
+        field_row(localize('teo_api_glossary_label') or "术语表（可选）",
+            field_input("teo_cfg_glossary_input", "api_glossary", 300,
+                localize('teo_api_glossary_placeholder') or "碳纤维:carbon fiber, 抗裂缝:crack resistance"),
+            form_errors.api_glossary,
+            "TEOcean_clear_field_api_glossary"),
+    }
+
+    local url_lower = (display_cfg.api_url or ""):lower()
     TEO._api_preset_dropdown = {
         preset = provider_key == "openai"
             and (url_lower:find("deepseek", 1, true) and "deepseek" or "openai")
@@ -1182,40 +1342,65 @@ G.FUNCS.TEOcean_ask_api_key = function()
         row({ text_node(localize('teo_api_settings_popup_title') or localize('teo_api_key_popup_title')
             or "AI API Settings", 0.5, G.C.UI.TEXT_LIGHT, true) }, 0.08),
         row({ text_node(subtitle, 0.28, { 1, 1, 1, 0.6 }, true) }, 0.04),
-        row({
-            text_node(localize('teo_api_presets') or "接口预设", 0.33, G.C.UI.TEXT_LIGHT),
-            { n = G.UIT.B, config = { w = 0.3, h = 0.1 } },
-            { n = G.UIT.C, config = { align = 'cl' }, nodes = { preset_dropdown } },
-        }, 0.08),
     }
 
-    if is_index then
-        local function model_button(label_text, button, model)
-            return action(label_text, button,
-                mod.config.api_model == model and G.C.BOOSTER or G.C.GREY, 2.0)
-        end
-        main_nodes[#main_nodes + 1] = row({
-            text_node(localize('teo_api_index_models') or "免费模型", 0.3, G.C.UI.TEXT_LIGHT)
-        }, 0.06)
-        main_nodes[#main_nodes + 1] = row({
-            model_button("2B", "TEOcean_api_model_2b", "Index-Translate-2B"),
-            model_button("9B", "TEOcean_api_model_9b", "Index-Translate-9B"),
-            model_button("35B-A3B", "TEOcean_api_model_35b", "Index-Translate-35B-A3B"),
-        }, 0.05)
+    if pending_errors then
+        main_nodes[#main_nodes + 1] = TEO_UI.alert({
+            kind = 'error',
+            text = TEO_UI.L('teo_api_alert_invalid', '配置未保存，请修正下方标红的字段'),
+            wrap = 8.4,
+        })
     end
 
-    main_nodes[#main_nodes + 1] = row({ fields_column }, 0.06)
+    main_nodes[#main_nodes + 1] = TEO_UI.form_item({
+        label = localize('teo_api_presets') or "接口预设",
+        input = {
+            n = G.UIT.C,
+            config = { align = 'cl' },
+            nodes = { preset_dropdown or text_node('-', 0.3, G.C.UI.TEXT_DARK) }
+        },
+        label_w = FIELD_LABEL_W,
+    })
+
+    if is_index then
+        local model_items = {}
+        local current_model = TEO._api_key_display_config.api_model
+        for _, item in ipairs({
+            { label = "2B", button = "TEOcean_api_model_2b", model = "Index-Translate-2B" },
+            { label = "9B", button = "TEOcean_api_model_9b", model = "Index-Translate-9B" },
+            { label = "35B-A3B", button = "TEOcean_api_model_35b", model = "Index-Translate-35B-A3B" },
+        }) do
+            model_items[#model_items + 1] = {
+                label = item.label,
+                button = item.button,
+                active = current_model == item.model,
+            }
+        end
+        main_nodes[#main_nodes + 1] = TEO_UI.form_item({
+            label = localize('teo_api_index_models') or "免费模型",
+            input = {
+                n = G.UIT.C,
+                config = { align = 'cl' },
+                nodes = { TEO_UI.segmented({ items = model_items }) }
+            },
+            label_w = FIELD_LABEL_W,
+        })
+    end
+
+    for _, node in ipairs(field_nodes) do
+        main_nodes[#main_nodes + 1] = node
+    end
+
     main_nodes[#main_nodes + 1] = row({
-        action(localize('teo_b_clear') or "清空", "TEOcean_clear_api_key", G.C.RED, 2.6),
         action(localize('teo_b_paste') or "粘贴", "TEOcean_paste_api_key", G.C.GREEN, 2.6),
-    }, 0.05)
-    main_nodes[#main_nodes + 1] = row({
         action(localize('teo_b_get_key') or "获取API文档", "TEOcean_get_api_key_url", G.C.ORANGE, 2.6),
-        action(localize('teo_b_test_api') or "检测可用性", "TEOcean_test_api_key", G.C.BLUE, 2.6),
     }, 0.05)
     main_nodes[#main_nodes + 1] = row({
-        action(localize('teo_b_set') or "确认", "TEOcean_save_api_key_display", G.C.BOOSTER, 2.6),
+        action(localize('teo_b_test_api') or "检测可用性", "TEOcean_test_api_key", G.C.BLUE, 2.6),
         action(localize('teo_b_cancel') or "取消", "TEOcean_cancel_api_key", G.C.GREY, 2.6),
+    }, 0.05)
+    main_nodes[#main_nodes + 1] = row({
+        action(localize('teo_b_set') or "确认", "TEOcean_save_api_key_display", G.C.BOOSTER, 5.6),
     }, 0.05)
 
     G.FUNCS.overlay_menu({
@@ -1255,6 +1440,23 @@ G.FUNCS.TEOcean_save_api_key_display = function(e)
         local key_input = TEO_trim_string and TEO_trim_string(cfg.api_key) or (cfg.api_key or "")
         local old_key = cfg._original_api_key or mod.config.api_key or ""
 
+        local provider = TEO_detect_ai_provider and TEO_detect_ai_provider(new_url, "auto") or "openai"
+        local provider_key = (TEO_get_ai_provider_key and TEO_get_ai_provider_key(provider)) or provider
+
+        local errors = TEO_validate_api_form({
+            api_url = new_url,
+            api_model = new_model,
+            api_key = key_input,
+        }, provider_key)
+
+        if next(errors) then
+            TEO._api_form_errors = errors
+            TEO._api_form_dirty = true
+            TEO_set_mobile_text_input(false)
+            G.FUNCS.TEOcean_ask_api_key()
+            return
+        end
+
         local is_unchanged_mask = (key_input:match("^%*+$") ~= nil) and #old_key > 0 and #key_input == #old_key
         local final_key = is_unchanged_mask and old_key or key_input
 
@@ -1267,6 +1469,9 @@ G.FUNCS.TEOcean_save_api_key_display = function(e)
 
         print("[TEOcean] AI API 配置已保存 (Key hidden)")
     end
+    TEO._api_form_errors = nil
+    TEO._api_form_dirty = nil
+    TEO._api_key_display_config = nil
     TEO_set_mobile_text_input(false)
     if TEO and TEO.id and G.FUNCS["openModUI_" .. TEO.id] then
         G.FUNCS["openModUI_" .. TEO.id]()
@@ -1281,6 +1486,9 @@ G.FUNCS.TEOcean_save_api_key = function()
 end
 
 G.FUNCS.TEOcean_cancel_api_key = function()
+    TEO._api_form_errors = nil
+    TEO._api_form_dirty = nil
+    TEO._api_key_display_config = nil
     TEO_set_mobile_text_input(false)
     if TEO and TEO.id and G.FUNCS["openModUI_" .. TEO.id] then
         G.FUNCS["openModUI_" .. TEO.id]()
@@ -1364,31 +1572,51 @@ G.FUNCS.TEOcean_paste_api_key = function()
     end
 end
 
+G.FUNCS.openAiCacheDirectory = function()
+    if love and love.system then
+        love.system.openURL(TEO.path .. 'impl/ai/')
+    end
+end
+
 -- AI缓存管理弹窗
 G.FUNCS.TEOcean_ai_cache_manager = function()
-    local scale = 0.4
     local cached_mods = TEO_get_ai_cached_mods and TEO_get_ai_cached_mods() or {}
 
-    -- 创建Mod列表节点
+    local name_w = 7.4
+    local count_w = 1.2
+    local action_w = 1.5
+
     local mod_list_nodes = {}
+
     if #cached_mods == 0 then
-        table.insert(mod_list_nodes, {
-            n = G.UIT.R,
-            config = { align = "cm", padding = 0.3 },
-            nodes = {
-                { n = G.UIT.T, config = { text = localize('teo_no_ai_cache') or '暂无AI缓存', scale = 0.5, colour = G.C.UI.TEXT_LIGHT } }
-            }
+        mod_list_nodes[#mod_list_nodes + 1] = TEO_UI.empty({
+            glyph = '0',
+            title = TEO_UI.L('teo_no_ai_cache', '暂无 AI 缓存'),
+            lines = {
+                TEO_UI.L('teo_no_ai_cache_hint1', '翻译过的卡牌会自动缓存到 impl/ai/'),
+                TEO_UI.L('teo_no_ai_cache_hint2', '下次启动直接读取，不会重复请求'),
+            },
+            action = {
+                label = TEO_UI.L('teo_open_cache_dir', '打开缓存目录'),
+                button = 'openAiCacheDirectory',
+            },
         })
     else
-        for _, mod_info in ipairs(cached_mods) do
-            -- 为每个按钮创建动态回调函数
+        mod_list_nodes[#mod_list_nodes + 1] = TEO_UI.table_header({
+            cells = {
+                { label = TEO_UI.L('teo_cache_col_mod', '模组'), w = name_w, align = 'cl' },
+                { label = TEO_UI.L('teo_cache_col_count', '条目'), w = count_w, align = 'cr' },
+                { label = TEO_UI.L('teo_cache_col_action', '操作'), w = action_w, align = 'cr' },
+            },
+        })
+
+        for index, mod_info in ipairs(cached_mods) do
             local button_func_name = "TEOcean_clear_ai_cache_" .. mod_info.id
             G.FUNCS[button_func_name] = function()
                 if TEO_clear_ai_cache_for_mod then
                     local success = TEO_clear_ai_cache_for_mod(mod_info.id)
                     if success then
                         print('[TEOcean] 已清除Mod AI缓存:', mod_info.id)
-                        -- 刷新弹窗
                         G.FUNCS.TEOcean_ai_cache_manager()
                     else
                         print('[TEOcean] 清除Mod AI缓存失败:', mod_info.id)
@@ -1396,21 +1624,43 @@ G.FUNCS.TEOcean_ai_cache_manager = function()
                 end
             end
 
-            table.insert(mod_list_nodes, {
+            mod_list_nodes[#mod_list_nodes + 1] = {
                 n = G.UIT.R,
-                config = { align = "cm", padding = 0.05, minh = 0.6, r = 0.1, colour = G.C.BLACK, emboss = 0.05 },
+                config = {
+                    align = "cm",
+                    padding = 0.04,
+                    minh = 0.62,
+                    r = 0.1,
+                    colour = (index % 2 == 0) and HEX('1B2027') or G.C.BLACK
+                },
                 nodes = {
                     {
                         n = G.UIT.C,
-                        config = { align = "cl", padding = 0.1, minw = 8 },
+                        config = { align = "cl", padding = 0.06, minw = name_w, maxw = name_w },
                         nodes = {
-                            { n = G.UIT.T, config = { text = mod_info.name, scale = 0.4, colour = G.C.WHITE, shadow = true } },
-                            { n = G.UIT.T, config = { text = ' (' .. mod_info.card_count .. ')', scale = 0.35, colour = G.C.UI.TEXT_DARK } }
+                            {
+                                n = G.UIT.T,
+                                config = { text = mod_info.name, scale = 0.36, colour = G.C.WHITE, shadow = true }
+                            }
                         }
                     },
                     {
                         n = G.UIT.C,
-                        config = { align = "cr", padding = 0.1 },
+                        config = { align = "cr", padding = 0.06, minw = count_w, maxw = count_w },
+                        nodes = {
+                            {
+                                n = G.UIT.T,
+                                config = {
+                                    text = tostring(mod_info.card_count),
+                                    scale = 0.34,
+                                    colour = G.C.UI.TEXT_LIGHT
+                                }
+                            }
+                        }
+                    },
+                    {
+                        n = G.UIT.C,
+                        config = { align = "cr", padding = 0.04, minw = action_w, maxw = action_w },
                         nodes = {
                             UIBox_button({
                                 button = button_func_name,
@@ -1418,12 +1668,12 @@ G.FUNCS.TEOcean_ai_cache_manager = function()
                                 minw = 1.2,
                                 minh = 0.5,
                                 scale = 0.35,
-                                colour = HEX('E76F51') -- Burnt Orange
+                                colour = HEX('E76F51')
                             })
                         }
                     }
                 }
-            })
+            }
         end
     end
 
