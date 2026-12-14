@@ -816,12 +816,6 @@ local function TEO_find_loc_entry(loc_table, set_key, card_key)
     return nil
 end
 
-local function TEO_runtime_override_source(mod_id, set_key, card_key)
-    local sources = TEO_ai_runtime_override_sources
-    if type(sources) ~= 'table' or not mod_id or not set_key or not card_key then return nil end
-    return sources[mod_id] and sources[mod_id][set_key] and sources[mod_id][set_key][card_key] or nil
-end
-
 --- 获取受保护的人工翻译。返回值: loc, is_tree, source.
 --- source 为 impl / target / runtime.
 function TEO_get_protected_manual_localization(mod_id, set_key, card_key, options)
@@ -846,17 +840,28 @@ function TEO_get_protected_manual_localization(mod_id, set_key, card_key, option
         end
     end
 
+    local paths
+    local source_text = type(source_data) == 'table' and source_data.text
+    local function find_target(first, last)
+        for i = first, last do
+            local data = TEO_read_target_loc_file(paths[i])
+            local entry, is_tree = TEO_find_loc_entry(data, set_key, card_key)
+            if entry and not TEO_loc_equals(entry, source_data, true) then
+                -- 备用文件可能仍有英文占位或只有名称，不用它挡住后续翻译。
+                if i <= 2 or not source_text or not TEO_loc_has_content({text = source_text})
+                    or (type(entry) == 'table' and TEO_loc_has_content({text = entry.text})
+                        and not TEO_deep_equal(entry.text, source_text)) then
+                    return entry, is_tree, 'target'
+                end
+            end
+        end
+    end
     if include_target_lang_file and not TEO_is_source_language(lang) then
         local target_mod = TEO_find_target_mod(mod_id)
         if target_mod and target_mod.path then
-            local target_file = TEO_ensure_slash(target_mod.path) .. 'localization/' .. lang .. '.lua'
-            if NFS.getInfo(target_file) then
-                local target_data = TEO_read_loc_file(target_file)
-                local target_loc, target_is_tree = TEO_find_loc_entry(target_data, set_key, card_key)
-                if target_loc and not (source_data and TEO_loc_equals and TEO_loc_equals(target_loc, source_data)) then
-                    return target_loc, target_is_tree, 'target'
-                end
-            end
+            paths = TEO_language_read_paths(TEO_ensure_slash(target_mod.path) .. 'localization/', lang)
+            local entry, is_tree = find_target(1, 2)
+            if entry then return entry, is_tree, 'target' end
         end
     end
 
@@ -868,14 +873,10 @@ function TEO_get_protected_manual_localization(mod_id, set_key, card_key, option
             local runtime_is_tree = runtime_loc and TEO_loc_translation_uses_tree and
                 TEO_loc_translation_uses_tree(runtime_loc)
             if runtime_loc and TEO_loc_has_content and TEO_loc_has_content(runtime_loc, runtime_is_tree) then
-                local source = TEO_runtime_override_source(mod_id, candidate_set, card_key)
-                if source == 'ai' or source == 'cache' then
+                if TEO_is_runtime_ai_entry and TEO_is_runtime_ai_entry(runtime_loc) then
                     goto continue_runtime
                 end
-                if source == 'manual' then
-                    return runtime_loc, runtime_is_tree, 'runtime'
-                end
-                if not (source_data and TEO_loc_equals and TEO_loc_equals(runtime_loc, source_data)) then
+                if not (source_data and TEO_loc_equals and TEO_loc_equals(runtime_loc, source_data, true)) then
                     return runtime_loc, runtime_is_tree, 'runtime'
                 end
             end
@@ -883,6 +884,8 @@ function TEO_get_protected_manual_localization(mod_id, set_key, card_key, option
         end
     end
 
+    -- 运行时人工翻译优先于备用文件。按条目查找，允许多个文件各自只翻译一部分。
+    if paths then return find_target(3, #paths) end
     return nil
 end
 
@@ -928,33 +931,17 @@ function TEO_resolve_card_localization(mod_id, set_key, card_key)
 
     -- 2. 检查 impl/ai AI缓存
     if TEO_get_ai_card_translation then
-        local ai_cached, ai_cached_is_tree = TEO_get_ai_card_translation(mod_id, set_key, card_key)
-        local ai_cached_type = type(ai_cached)
-        local ai_cached_has_content = false
-        if ai_cached_type == 'table' then
-            ai_cached_has_content = TEO_loc_has_content and TEO_loc_has_content(ai_cached, ai_cached_is_tree)
-        elseif ai_cached_type == 'string' then
-            ai_cached_has_content = ai_cached ~= ""
-        end
-        local expected_is_tree = original_is_tree
-        if expected_is_tree == nil and G and G.localization and G.localization.descriptions then
-            local current_target_loc = G.localization.descriptions[actual_set_key] and
-                G.localization.descriptions[actual_set_key][card_key] or nil
-            expected_is_tree = current_target_loc and TEO_loc_translation_uses_tree and
-                TEO_loc_translation_uses_tree(current_target_loc) or nil
-        end
-        local cache_shape_matches = expected_is_tree == nil or ai_cached_is_tree == expected_is_tree
-
-        if ai_cached and ai_cached_has_content and cache_shape_matches then
+        local descriptions = G and G.localization and G.localization.descriptions
+        local current_set = descriptions and descriptions[actual_set_key]
+        local expected = original_data or (current_set and current_set[card_key])
+        local ai_cached, ai_cached_is_tree = TEO_get_ai_card_translation(mod_id, set_key, card_key, expected)
+        if ai_cached then
             if TEO_dbg_print then
                 TEO_dbg_print('[TEOcean AI Loc] 使用AI缓存:', mod_id, set_key, card_key)
             end
             -- AI缓存的数据需要应用到 G.localization
             TEO_apply_ai_override(mod_id, set_key, card_key, ai_cached, ai_cached_is_tree, original_data, 'cache')
             return ai_cached
-        elseif ai_cached and ai_cached_has_content and TEO_dbg_print and expected_is_tree ~= nil and not cache_shape_matches then
-            TEO_dbg_print('[TEOcean AI Loc] 跳过结构不匹配的AI缓存:', mod_id, set_key, card_key,
-                ai_cached_is_tree and 'tree' or 'flat', 'expected', expected_is_tree and 'tree' or 'flat')
         end
     end
 

@@ -9,7 +9,8 @@ function TEO_set_debug_mode(enabled)
     TEO_DEBUG = enabled
 end
 function TEO_get_mod()
-    return SMODS.current_mod or TEO
+    -- 在其他 mod 的回调中 SMODS.current_mod 可能临时指向对方。
+    return TEO or SMODS.current_mod
 end
 
 function TEO_ensure_slash(path)
@@ -274,6 +275,10 @@ function TEO_collect_text_parts(value, parts)
     return parts
 end
 
+local function is_parsed_loc_field(key)
+    return key == 'name_parsed' or key == 'text_parsed' or key == 'unlock_parsed'
+end
+
 function TEO_loc_translation_uses_tree(data)
     if type(data) ~= 'table' then return false end
     if type(data.name) == 'table' then
@@ -283,7 +288,8 @@ function TEO_loc_translation_uses_tree(data)
         return true
     end
     for k, v in pairs(data) do
-        if k ~= 'name' and k ~= 'text' and type(v) == 'table' and TEO_table_has_nested_table(v) then
+        if k ~= 'name' and k ~= 'text' and not is_parsed_loc_field(k) and
+            type(v) == 'table' and TEO_table_has_nested_table(v) then
             return true
         end
     end
@@ -312,7 +318,7 @@ function TEO_get_loc_set_key_candidates(set_key)
     return candidates
 end
 
-function TEO_loc_has_content(loc_data, is_tree)
+function TEO_loc_has_content(loc_data)
     if type(loc_data) == 'string' then
         return loc_data ~= ''
     end
@@ -336,10 +342,7 @@ function TEO_loc_has_content(loc_data, is_tree)
     if value_has_content(loc_data.name) or value_has_content(loc_data.text) or value_has_content(loc_data.unlock) then
         return true
     end
-    if is_tree then
-        return next(loc_data) ~= nil
-    end
-    return next(loc_data) ~= nil
+    return TEO_is_sequence_table(loc_data) and value_has_content(loc_data)
 end
 
 function TEO_strip_runtime_loc_metadata(node)
@@ -349,7 +352,7 @@ function TEO_strip_runtime_loc_metadata(node)
 
     local res = {}
     for k, v in pairs(node) do
-        if k ~= 'name_parsed' and k ~= 'text_parsed' and k ~= 'unlock_parsed' then
+        if not is_parsed_loc_field(k) then
             res[k] = TEO_strip_runtime_loc_metadata(v)
         end
     end
@@ -383,8 +386,23 @@ function TEO_deep_equal(lhs, rhs)
     return true
 end
 
-function TEO_loc_equals(lhs, rhs)
-    return TEO_deep_equal(TEO_strip_runtime_loc_metadata(lhs), TEO_strip_runtime_loc_metadata(rhs))
+function TEO_loc_equals(lhs, rhs, allow_regrouping)
+    if type(lhs) ~= 'table' or type(rhs) ~= 'table' then return lhs == rhs end
+    if TEO_is_sequence_table(lhs) or TEO_is_sequence_table(rhs) then return TEO_deep_equal(lhs, rhs) end
+    -- 只比较可翻译的字段，忽略 SMODS 解析缓存和模组附加的运行时数据。
+    if not TEO_deep_equal(lhs.name, rhs.name) or not TEO_deep_equal(lhs.unlock, rhs.unlock) then return false end
+    if TEO_deep_equal(lhs.text, rhs.text) then return true end
+    -- 模组可能在加载后才把完全相同的原文按行分框。只有与源文本比较时才允许这种差异。
+    if allow_regrouping and TEO_is_sequence_table(lhs.text) and TEO_is_sequence_table(rhs.text)
+        and (TEO_table_has_nested_table(lhs.text) or TEO_table_has_nested_table(rhs.text)) then
+        return TEO_deep_equal(TEO_collect_text_parts(lhs.text), TEO_collect_text_parts(rhs.text))
+    end
+    return false
+end
+
+-- 游戏对空字符串返回 nil。保留占位行，避免后续行移位或被 ipairs 截断。
+function TEO_parse_loc_line(line)
+    return loc_parse_string(line == '' and ' ' or line)
 end
 
 function TEO_loc_translation_shape_matches(expected, actual)
@@ -479,6 +497,37 @@ function TEO_read_loc_file(path)
         end
         return res
     end
+end
+
+-- 只用于读取目标 mod 的本地化，不改变备份、写入或 AI 缓存所用的语言键。
+function TEO_language_read_paths(dir, lang)
+    local paths = {dir .. lang .. '.lua', dir .. lang .. '.json'}
+    if lang == 'zh_CN' or lang == 'zh-CN' or lang == 'zh-cn' then
+        for _, alias in ipairs({'zh_CN', 'zh-CN', 'zh-cn'}) do
+            if alias ~= lang then
+                paths[#paths + 1] = dir .. alias .. '.lua'
+                paths[#paths + 1] = dir .. alias .. '.json'
+            end
+        end
+    end
+    return paths
+end
+
+-- 同一文件中的卡牌共享只读数据，避免悬停时反复执行整个语言文件。
+local target_files = {}
+function TEO_read_target_loc_file(path)
+    local info = NFS.getInfo(path)
+    local cached = target_files[path]
+    if cached and info and info.modtime == cached.modtime and info.size == cached.size then
+        return cached.data
+    end
+    target_files[path] = nil
+    if not info then return nil end
+    local data = TEO_read_loc_file(path)
+    if data and info.modtime then
+        target_files[path] = {modtime = info.modtime, size = info.size, data = data}
+    end
+    return data
 end
 
 function TEO_normalize_str(s)

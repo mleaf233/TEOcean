@@ -79,7 +79,9 @@ function TEO_get_original_localization(mod_id, loc_type, loc_key, preserve_struc
             -- TEO_dbg_print('[TEOcean]   - 尝试在第', i, '层基础表中查找:', c_type)
             if type(base) == 'table' then
                 -- 尝试匹配分类 (例如 Joker) 及其复数和大小写形式
+                local actual = TEO_resolve_actual_loc_set_key(c_type)
                 local cat_names = { c_type, c_type .. 's', c_type:lower(), c_type:lower() .. 's' }
+                if actual ~= c_type then table.insert(cat_names, 1, actual) end
                 for _, cat_name in ipairs(cat_names) do
                     local category = base[cat_name]
                     if not category then
@@ -131,19 +133,15 @@ function TEO_get_original_localization(mod_id, loc_type, loc_key, preserve_struc
     local function lookup_loc_paths(paths, log_label, found_label)
         for _, path in ipairs(paths) do
             TEO_dbg_print('[TEOcean ' .. lookup_mode .. '] 尝试读取' .. log_label .. ':', path)
-            if NFS.getInfo(path) then
-                local loc_tbl = TEO_read_loc_file(path)
-                if loc_tbl then
-                    local found_text = flexible_lookup(loc_tbl, loc_type, loc_key)
-                    if found_text then
-                        TEO_dbg_print('[TEOcean ' .. lookup_mode .. '] 在' .. found_label .. '中找到目标文本!')
-                        return found_text
-                    end
-                else
-                    TEO_dbg_print('[TEOcean ' .. lookup_mode .. '] 警告: ' .. found_label .. '文件载入结果为空')
+            local loc_tbl = TEO_read_target_loc_file(path)
+            if loc_tbl then
+                local found_text = flexible_lookup(loc_tbl, loc_type, loc_key)
+                if found_text then
+                    TEO_dbg_print('[TEOcean ' .. lookup_mode .. '] 在' .. found_label .. '中找到目标文本!')
+                    return found_text
                 end
             else
-                TEO_dbg_print('[TEOcean ' .. lookup_mode .. '] 路径不存在:', path)
+                TEO_dbg_print('[TEOcean ' .. lookup_mode .. '] 未读取到本地化:', path)
             end
         end
         return nil
@@ -151,31 +149,31 @@ function TEO_get_original_localization(mod_id, loc_type, loc_key, preserve_struc
 
     if lookup_mode == "display" then
         -- UI 对照只显示当前语言的原 mod 翻译，不回退到英文。
-        local backup_paths = {
-            teo_path .. 'impl/backup/' .. mod_id .. '/localization/' .. lang .. '.lua'
-        }
+        local backup_paths = TEO_language_read_paths(teo_path .. 'impl/backup/' .. mod_id .. '/localization/', lang)
         original_text = lookup_loc_paths(backup_paths, '原版翻译备份', '原版翻译备份')
 
         if not original_text and target_path then
-            local current_lang_paths = {
-                target_path .. 'localization/' .. lang .. '.lua'
-            }
+            local current_lang_paths = TEO_language_read_paths(target_path .. 'localization/', lang)
             original_text = lookup_loc_paths(current_lang_paths, '目标当前语言本地化', '目标当前语言本地化')
         end
     else
         -- AI 源文本优先使用英文/default，不读取当前语言翻译。
         if target_path then
             local source_paths = {
-                target_path .. 'localization/en-us.lua',
                 target_path .. 'localization/default.lua',
+                target_path .. 'localization/default.json',
+                target_path .. 'localization/en-us.lua',
+                target_path .. 'localization/en-us.json',
             }
             original_text = lookup_loc_paths(source_paths, 'AI 源文本', 'AI 源文本')
         end
 
         if not original_text then
             local backup_source_paths = {
-                teo_path .. 'impl/backup/' .. mod_id .. '/localization/en-us.lua',
                 teo_path .. 'impl/backup/' .. mod_id .. '/localization/default.lua',
+                teo_path .. 'impl/backup/' .. mod_id .. '/localization/default.json',
+                teo_path .. 'impl/backup/' .. mod_id .. '/localization/en-us.lua',
+                teo_path .. 'impl/backup/' .. mod_id .. '/localization/en-us.json',
             }
             original_text = lookup_loc_paths(backup_source_paths, 'AI 源文本备份', 'AI 源文本备份')
         end
@@ -316,6 +314,29 @@ function TEO_get_original_localization(mod_id, loc_type, loc_key, preserve_struc
         end
     end
 
+    -- SMODS 内联 loc_txt 既可以是条目，也可以是语言表；运行时还会原地
+    -- 写入 *_parsed。缓存独立的源文本，避免把渲染数据误当结构或翻译。
+    if lookup_mode == 'source' and type(original_text) == 'table' then
+        original_text = original_text.default or original_text['en-us'] or original_text
+        if type(original_text) == 'table' and not TEO_is_sequence_table(original_text) then
+            original_text = TEO_deep_copy({name = original_text.name, text = original_text.text, unlock = original_text.unlock})
+        end
+        if not TEO_loc_has_content(original_text) then original_text = nil end
+    end
+    -- 分文件加载或动态注册的条目可能仅在 G.localization 中存在。中文环境下
+    -- 只回退到明显为英文的游戏文本，不把已有中文或上一次的 AI 译文当作原文。
+    if lookup_mode == 'source' and not original_text and lang:match('^zh') then
+        local descriptions = G and G.localization and G.localization.descriptions
+        local category = descriptions and descriptions[TEO_resolve_actual_loc_set_key(loc_type)]
+        local entry = category and category[loc_key]
+        if type(entry) == 'table' and not (TEO_is_runtime_ai_entry and TEO_is_runtime_ai_entry(entry)) then
+            local fields = {name = entry.name, text = entry.text, unlock = entry.unlock}
+            local visible = table.concat(TEO_collect_text_parts(fields), ' '):gsub('{.-}', '')
+            if visible:find('%a%a') and not visible:find('[\128-\255]') then
+                original_text = TEO_deep_copy(fields)
+            end
+        end
+    end
     if preserve_structure then
         original_loc_cache[cache_key] = original_text
         return original_text

@@ -261,7 +261,7 @@ local function parse_glossary_terms(glossary_input)
     if raw == "" then return {} end
 
     local terms = {}
-    local normalized = raw:gsub("，", ",") .. ","
+    local normalized = raw:gsub("，", ","):gsub("；", ","):gsub(";", ","):gsub("\r\n", ","):gsub("[\r\n]", ",") .. ","
     for raw_item in normalized:gmatch("(.-),") do
         local item = trim(raw_item)
         if item ~= "" then
@@ -284,6 +284,24 @@ local function parse_glossary_terms(glossary_input)
     return terms
 end
 
+local CONFIGURED_GLOSSARY_MARKER = "【用户指定术语表】"
+
+local function append_configured_glossary(system_prompt, glossary)
+    local prompt = trim(system_prompt)
+    local terms = parse_glossary_terms(glossary)
+    if #terms == 0 or prompt:find(CONFIGURED_GLOSSARY_MARKER, 1, true) then
+        return prompt
+    end
+
+    local lines = {
+        "",
+        CONFIGURED_GLOSSARY_MARKER,
+        "以下术语是本项目的固定译名。源文出现对应原文时，必须使用指定译文，不得自行改写、换成同义词或省略。",
+    }
+    for _, term in ipairs(terms) do lines[#lines + 1] = term end
+    return prompt .. "\n" .. table.concat(lines, "\n")
+end
+
 local function is_json_object_text(text)
     local stripped = trim(text)
     if stripped:sub(1, 1) ~= "{" or stripped:sub(-1) ~= "}" then
@@ -302,7 +320,7 @@ local function build_index_translate_prompt(system_prompt, user_text, glossary)
 
     local constraints = {}
     local terms = parse_glossary_terms(glossary)
-    if #terms > 0 then
+    if #terms > 0 and not rules:find(CONFIGURED_GLOSSARY_MARKER, 1, true) then
         constraints[#constraints + 1] = "【硬性要求】专名/术语对照: " .. table.concat(terms, "、")
     end
     if rules ~= "" then
@@ -377,7 +395,8 @@ function TEO_build_ai_request(cfg, system_prompt, user_text)
         ["Content-Type"] = "application/json"
     }
     local body = {}
-    local prompt = trim(system_prompt)
+    -- 统一把设置页术语表注入所有供应商的最终请求；此前只有 Index 分支使用它。
+    local prompt = append_configured_glossary(system_prompt, cfg.glossary)
     local user = tostring(user_text or "")
 
     if provider == "openai" then
@@ -475,6 +494,9 @@ function TEO_parse_ai_response(provider, status_code, raw_body)
 
     local ok, data = pcall(json.decode, body_text)
     if not ok or type(data) ~= "table" then
+        if tonumber(status_code) ~= 200 then
+            return false, nil, 'HTTP ' .. tostring(status_code) .. ' (non-JSON response)'
+        end
         return false, nil, "Invalid JSON response (" .. tostring(body_source) .. ")", {
             raw_body_type = type(raw_body),
             normalized_body_source = body_source,

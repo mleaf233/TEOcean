@@ -105,7 +105,7 @@ function generate_card_ui(_c, full_UI_table, specific_vars, card_type, badges, h
     local translation_set = localization_target.set_key
     local translation_key = localization_target.loc_key
 
-    if mod_id and mod_id ~= 'base' and TEO_set_last_hovered_translation_target then
+    if not full_UI_table and not TEO_suspend_ai_resolve and mod_id and mod_id ~= 'base' and TEO_set_last_hovered_translation_target then
         TEO_set_last_hovered_translation_target(mod_id, translation_set, translation_key, _c.name or translation_key)
     end
 
@@ -119,6 +119,9 @@ function generate_card_ui(_c, full_UI_table, specific_vars, card_type, badges, h
     -- 1. 执行原逻辑（此时 G.localization 已更新）
     local result = generate_card_ui_ai_ref(_c, full_UI_table, specific_vars, card_type, badges, hide_desc, main_start,
         main_end, card)
+    if ai_enabled and mod_id and mod_id ~= 'base' then
+        TEO_track_ai_popup(full_UI_table or result, mod_id, translation_set, translation_key)
+    end
 
     -- Debug: 输出当前显示的翻译文本
     if TEO_DEBUG == true and G.localization and G.localization.descriptions then
@@ -155,7 +158,7 @@ function create_UIBox_blind_popup(blind, discovered, vars)
         mod_id = blind.mod and blind.mod.id
     end
 
-    if mod_id and mod_id ~= 'base' and blind_key and TEO_set_last_hovered_translation_target then
+    if not TEO_suspend_ai_resolve and mod_id and mod_id ~= 'base' and blind_key and TEO_set_last_hovered_translation_target then
         TEO_set_last_hovered_translation_target(mod_id, 'Blind', blind_key, blind.name or blind_key)
     end
 
@@ -168,6 +171,9 @@ function create_UIBox_blind_popup(blind, discovered, vars)
 
     -- 执行原逻辑（此时G.localization可能已被更新）
     local result = create_UIBox_blind_popup_ai_ref(blind, discovered, vars)
+    if ai_enabled and mod_id and mod_id ~= 'base' and blind_key then
+        TEO_track_ai_popup(result, mod_id, 'Blind', blind_key, {blind = blind, discovered = discovered, vars = vars})
+    end
 
     -- Debug: 输出当前显示的盲注翻译文本
     if TEO_DEBUG == true and G.localization and G.localization.descriptions then
@@ -189,12 +195,36 @@ function create_UIBox_blind_popup(blind, discovered, vars)
     return result
 end
 
+-- 原版只在 viewed_back.name 变化时重建牌组预览；异步译文不会改变这个内部名。
+-- 让当前节点在本地化条目被替换后走一次原版刷新路径，不重复触发切换牌组的副作用。
+local function watch_back_label(callback)
+    local check = G.FUNCS[callback]
+    if not check then return end
+    local previous = setmetatable({}, { __mode = 'k' })
+    G.FUNCS[callback] = function(e)
+        local back = G.GAME and G.GAME.viewed_back
+        local center = back and back.effect and back.effect.center
+        local descriptions = G.localization and G.localization.descriptions
+        local entry = center and descriptions and descriptions.Back and descriptions.Back[center.key]
+        if entry and center.mod and center.mod.id ~= 'base' and e and e.config then
+            if previous[e] and previous[e] ~= entry and e.config.id == back.name then
+                back.loc_name = localize{type = 'name_text', set = 'Back', key = center.key}
+                e.config.id = nil
+            end
+            previous[e] = entry
+        end
+        return check(e)
+    end
+end
+
 -- Hook G.FUNCS.change_viewed_back for Back AI translation
 -- 当用户在收藏界面切换卡背时触发
 local change_viewed_back_ref = nil
 local function hook_change_viewed_back()
     if not change_viewed_back_ref and G.FUNCS and G.FUNCS.change_viewed_back then
         change_viewed_back_ref = G.FUNCS.change_viewed_back
+        watch_back_label('RUN_SETUP_check_back')
+        watch_back_label('RUN_SETUP_check_back_name')
         G.FUNCS.change_viewed_back = function(args)
             local TEO_mod = TEO_get_mod()
             local ai_enabled = TEO_mod and TEO_mod.config and TEO_mod.config.enable_ai_translation
@@ -217,19 +247,7 @@ local function hook_change_viewed_back()
                 end
             end
 
-            -- 执行原逻辑
-            local result = change_viewed_back_ref(args)
-
-            -- 执行后再次触发，确保 UI 更新后翻译已应用
-            if ai_enabled and G and G.GAME and G.GAME.viewed_back and G.GAME.viewed_back.effect and G.GAME.viewed_back.effect.center then
-                local viewed_back = G.GAME.viewed_back.effect.center
-                if viewed_back.mod and viewed_back.mod.id and viewed_back.mod.id ~= 'base' then
-                    -- 翻译已经在上面的 resolve_card_localization 中完成并缓存
-                    -- 这里只需要触发 UI 重新生成
-                end
-            end
-
-            return result
+            return change_viewed_back_ref(args)
         end
         TEO_dbg_print('[TEOcean AI] G.FUNCS.change_viewed_back Hook 已安装')
     end

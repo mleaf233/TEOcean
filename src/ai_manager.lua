@@ -16,65 +16,37 @@ local function TEO_get_ai_request_config()
     }
 end
 local AI_CARD_CACHE = {}         -- 卡牌级缓存：{ [mod_id] = { [set_key] = { [card_key] = { __teo_shape, __teo_content } } } }
-local PENDING_REQUESTS = {}      -- 正在请求中的文本哈希集合
+local cache_language
 local PENDING_CARD_REQUESTS = {} -- 卡牌级请求跟踪：{ [mod_id.set_key.card_key] = true }
 local LAST_HOVERED_TRANSLATION_TARGET = nil
 
-local LOC_REFRESH_PENDING = false
 local LOC_REFRESH_DELAY = 0.1
 local LOC_REFRESH_CONTEXTS = {}
-local refresh_hovered_card_popup = nil
+local refresh_remaining
+local popup_targets = setmetatable({}, { __mode = 'k' })
 TEO_suspend_ai_resolve = TEO_suspend_ai_resolve or false
 local REFRESHING_HOVERED_POPUP = false
 
 local function get_ai_card_id(mod_id, set_key, card_key)
     if not mod_id or not set_key or not card_key then return nil end
-    return tostring(mod_id) .. "." .. tostring(set_key) .. "." .. tostring(card_key)
+    return table.concat({TEO_get_cur_language() or 'zh_CN', mod_id, set_key, card_key}, '.')
 end
 
---- 请求延迟刷新本地化（批量处理）
+-- 嵌套的 info_queue 和主牌共用 full_UI_table。弱键不延长弹窗的生命周期。
+function TEO_track_ai_popup(ui, mod_id, set_key, card_key, blind_args)
+    local id = get_ai_card_id(mod_id, set_key, card_key)
+    if type(ui) ~= 'table' or not id then return end
+    local targets = popup_targets[ui] or {}
+    -- 同步命中缓存时本次 UI 已经用到了新值，无需再重建一次。
+    targets[id] = LOC_REFRESH_CONTEXTS[id] or false
+    targets.blind = blind_args
+    popup_targets[ui] = targets
+end
+
 local function TEO_request_localization_refresh(mod_id, set_key, card_key)
     local refresh_id = get_ai_card_id(mod_id, set_key, card_key)
-    if refresh_id then
-        LOC_REFRESH_CONTEXTS[refresh_id] = true
-    end
-    if LOC_REFRESH_PENDING then return end
-    LOC_REFRESH_PENDING = true
-
-    local function run_refresh()
-        local completed_ids = {}
-        for id in pairs(LOC_REFRESH_CONTEXTS) do
-            completed_ids[#completed_ids + 1] = id
-        end
-        table.sort(completed_ids)
-        LOC_REFRESH_CONTEXTS = {}
-        local completed_label = #completed_ids > 0 and table.concat(completed_ids, ", ") or "unknown"
-
-        if refresh_hovered_card_popup then
-            TEO_dbg_print("[TEOcean AI] 刷新当前悬停卡牌弹窗... 翻译完成:", completed_label)
-            local ok, refreshed, detail = pcall(refresh_hovered_card_popup, completed_ids)
-            if not ok then
-                print("[TEOcean AI] 刷新悬停弹窗异常:", tostring(refreshed), "翻译完成:", completed_label)
-            elseif refreshed == true then
-                TEO_dbg_print("[TEOcean AI] 悬停弹窗刷新成功:", tostring(detail), "翻译完成:", completed_label)
-            else
-                TEO_dbg_print("[TEOcean AI] 悬停弹窗未刷新:", tostring(detail), "翻译完成:", completed_label)
-            end
-        end
-        LOC_REFRESH_PENDING = false
-        return true
-    end
-
-    if G and G.E_MANAGER then
-        G.E_MANAGER:add_event(Event({
-            trigger = 'after',
-            delay = LOC_REFRESH_DELAY,
-            blockable = false,
-            func = run_refresh
-        }))
-    else
-        run_refresh()
-    end
+    LOC_REFRESH_CONTEXTS[refresh_id] = {}
+    refresh_remaining = refresh_remaining or LOC_REFRESH_DELAY
 end
 
 local json = JSON or require("json")
@@ -99,10 +71,9 @@ end
 local AI_MAX_CONCURRENT = 3
 local AI_STALL_SECONDS = 180
 local AI_INFLIGHT = 0
-local AI_INFLIGHT_SINCE = {}
+local AI_SLOTS = {}
 local AI_TASK_QUEUE = {}
 local AI_PUMPING = false
-local AI_SLOT_SEQ = 0
 
 local ai_pump_queue
 
@@ -116,20 +87,37 @@ local function ai_should_retry(code)
     if not numeric or numeric == 0 then
         return true
     end
-    return numeric == 429 or numeric >= 500
+    return numeric == 408 or numeric == 429 or numeric >= 500
+end
+
+local function card_request_active(language)
+    return TEO.config.enable_ai_translation and language == (TEO_get_cur_language() or 'zh_CN')
+end
+
+local function release_slot(slot)
+    if not AI_SLOTS[slot] then return false end
+    AI_SLOTS[slot] = nil
+    AI_INFLIGHT = AI_INFLIGHT - 1
+    return true
+end
+
+local function fail_task(task, reason)
+    AI_FAILED = AI_FAILED + 1
+    print('[TEOcean AI] 请求未完成:', tostring(reason))
+    if task.on_failure then pcall(task.on_failure, reason) end
 end
 
 local function ai_release_stalled_slots()
     local now = os.time()
-    for id, started in pairs(AI_INFLIGHT_SINCE) do
-        if now - started > AI_STALL_SECONDS then
-            AI_INFLIGHT_SINCE[id] = nil
-            AI_INFLIGHT = math.max(0, AI_INFLIGHT - 1)
-            if TEO_dbg_print then
-                TEO_dbg_print('[TEOcean AI] 请求超时，释放并发槽位')
-            end
+    local expired = {}
+    for slot, task in pairs(AI_SLOTS) do
+        if now - slot.started >= AI_STALL_SECONDS then
+            release_slot(slot)
+            expired[#expired + 1] = task
         end
     end
+    for _, task in ipairs(expired) do fail_task(task, 'timeout') end
+    ai_pump_queue()
 end
 
 ai_pump_queue = function()
@@ -138,15 +126,18 @@ ai_pump_queue = function()
 
     while AI_INFLIGHT < AI_MAX_CONCURRENT and #AI_TASK_QUEUE > 0 do
         local task = table.remove(AI_TASK_QUEUE, 1)
-        AI_SLOT_SEQ = AI_SLOT_SEQ + 1
-        local slot_id = AI_SLOT_SEQ
+        if task.language and not card_request_active(task.language) then
+            pcall(task.on_failure, 'cancelled')
+            goto next_task
+        end
+        local slot = { started = os.time() }
         AI_INFLIGHT = AI_INFLIGHT + 1
-        AI_INFLIGHT_SINCE[slot_id] = os.time()
+        AI_SLOTS[slot] = task
 
         local started, start_err = pcall(https.asyncRequest, task.url, task.options,
             function(code, body, resp_headers)
-                AI_INFLIGHT_SINCE[slot_id] = nil
-                AI_INFLIGHT = math.max(0, AI_INFLIGHT - 1)
+                -- 超时后迟到或重复的回调不能再次归还槽位、覆盖新请求的结果。
+                if not release_slot(slot) then return end
 
                 if ai_should_retry(code) and (task.attempts or 1) < AI_MAX_ATTEMPTS then
                     task.attempts = (task.attempts or 1) + 1
@@ -159,41 +150,33 @@ ai_pump_queue = function()
                     return
                 end
 
-                if tonumber(code) == 200 then
+                local ok, cb_err = pcall(task.callback, code, body, resp_headers)
+                if not ok then
+                    fail_task(task, cb_err)
+                elseif tonumber(code) == 200 then
                     AI_COMPLETED = AI_COMPLETED + 1
                 else
                     AI_FAILED = AI_FAILED + 1
                 end
-
-                local ok, cb_err = pcall(task.callback, code, body, resp_headers)
-                if not ok then
-                    print('[TEOcean AI] 响应回调异常:', tostring(cb_err))
-                end
                 ai_pump_queue()
             end)
 
-        if not started then
-            AI_INFLIGHT_SINCE[slot_id] = nil
-            AI_INFLIGHT = math.max(0, AI_INFLIGHT - 1)
-            print('[TEOcean AI] 请求发起失败:', tostring(start_err))
-            if task.on_start_failed then
-                pcall(task.on_start_failed, start_err)
-            end
+        if not started and release_slot(slot) then
+            fail_task(task, start_err)
         end
+        ::next_task::
     end
 
     AI_PUMPING = false
 end
 
-local function ai_enqueue_request(url, options, callback, on_start_failed, priority)
-    if #AI_TASK_QUEUE > 0 or AI_INFLIGHT >= AI_MAX_CONCURRENT then
-        ai_release_stalled_slots()
-    end
+local function ai_enqueue_request(url, options, callback, on_failure, priority, language)
     local task = {
         url = url,
         options = options,
         callback = callback,
-        on_start_failed = on_start_failed,
+        on_failure = on_failure,
+        language = language,
         priority = priority or 0
     }
     local insert_at = #AI_TASK_QUEUE + 1
@@ -210,80 +193,48 @@ local AI_BATCH_WINDOW = 2.0
 local AI_BATCH_PROBE = 0.35
 local AI_BATCH_MAX_CARDS = 12
 local AI_BATCH_PENDING = {}
-local AI_BATCH_STARTED = nil
-local AI_BATCH_LAST_ADD = nil
+local batch_age, batch_quiet = 0, 0
 local ai_batch_flush
 local ai_send_single
 
-local function ai_batch_now()
-    if G and G.TIMERS and G.TIMERS.REAL then return G.TIMERS.REAL end
-    return os.time()
-end
-
-local ai_batch_schedule
-ai_batch_schedule = function(delay)
-    local function tick()
-        local now = ai_batch_now()
-        local elapsed = now - (AI_BATCH_STARTED or now)
-        local quiet = now - (AI_BATCH_LAST_ADD or now)
-        if #AI_BATCH_PENDING >= AI_BATCH_MAX_CARDS or elapsed >= AI_BATCH_WINDOW or quiet >= AI_BATCH_PROBE then
-            ai_batch_flush()
-        else
-            ai_batch_schedule(math.max(0.05, math.min(AI_BATCH_PROBE, AI_BATCH_WINDOW - elapsed)))
-        end
-        return true
-    end
-
-    if G and G.E_MANAGER then
-        G.E_MANAGER:add_event(Event({
-            trigger = 'after',
-            delay = delay,
-            blockable = false,
-            func = tick
-        }))
-    else
-        ai_batch_flush()
-    end
-end
-
 local function ai_batch_add(item)
     if item.preserve_structure or not item.content then
-        ai_send_single(item)
+        local ok, err = pcall(ai_send_single, item)
+        if not ok then
+            PENDING_CARD_REQUESTS[item.card_id] = nil
+            print('[TEOcean AI] 构建请求异常:', item.card_id, tostring(err))
+        end
         return
     end
 
     AI_BATCH_PENDING[#AI_BATCH_PENDING + 1] = item
-    AI_BATCH_LAST_ADD = ai_batch_now()
-    if not AI_BATCH_STARTED then
-        AI_BATCH_STARTED = AI_BATCH_LAST_ADD
-        ai_batch_schedule(AI_BATCH_PROBE)
-    end
-    if #AI_BATCH_PENDING >= AI_BATCH_MAX_CARDS then
+    batch_quiet = 0
+    if #AI_BATCH_PENDING >= AI_BATCH_MAX_CARDS or not (Game and Game.update) then
         ai_batch_flush()
     end
 end
 
--- 系统提示词 (保持不变)
+-- 每一行都可能被模组单独放进一个 UI 区域。
 local sys_prompt = [[对**接下来我给你的文本内容**进行翻译成中文，要求如下：
 ### 输出格式 (必须)
-你必须仅返回一个合法的 JSON 对象，不要包含任何额外的 Markdown 代码块标签、前序或后续说明。输出类似这样的结构：
+你必须仅返回一个合法的 JSON 对象，不要包含任何额外的 Markdown 代码块标签、前序或后续说明。输入含 cards 时只按下方批量模式输出。单张牌的输出示例：
 {
   "name": "翻译后的卡牌名称",
-  "text": ["描述行1", "描述行2", ...]
+  "text": ["<|TEO1|> 描述行1", "<|TEO2|> 描述行2"]
 }
 以下是严格遵循的要求：
-1. 翻译后的语句如果不通顺，需要以中文的语序改变语句顺序（即json输出中数组的顺序）
+1. 可以在行内调整中文语序。严格保持每行的位置和含义，不要增删、合并、拆分或交换行
 2. 翻译中的游戏术语尽量还原
 3. 遇到数字时，统一用阿拉伯数字
 4. 保持原有层级、字段数量不变
 5. 只翻译字符串值；数字、布尔值、空表、控制标签和键名都不要改
 6. 遇到“倍乘”“倍增”时，不需要翻译出来，只需要写数字表示（例如X3、+10)
-8. 如果需要逗号，请改成另起一行文本，也就是不要出现逗号，句号同理
+8. 原文有 TEO 行号时逐个原样保留，例如 <|TEO1|>。没有行号时不要添加。占位符必须留在原行，空行也要保留
 10. 如果输入里存在 name/text 结构，保持它；如果存在更深层嵌套，也必须原样保留
 11. 不要把多层表拍平，不要合并不同 box
 12. 保留 {C:...}、#1#、^^ 等占位符
 13. 有 #1#/#2# 几率 的字样时，翻译为“有 #1#/#2# 几率”，不要翻译为“有 #1#/#2# 概率”，并且统一用 / 符号分割分子和分母，分母和分子之间不允许有中文
-14. 可供参考的替换词汇表，遇到词汇匹配可直接根据选择替换（每个词汇以|或换行分隔）：
+14. 以下是游戏固定术语表。原文出现对应词汇时必须优先使用指定译名，不要自行换成同义词；每个词汇以|或换行分隔：
 Arcana -> 秘术 | Minor Arcana Packs -> 秘术包 | Jumbo Arcana Pack -> 巨型秘术包 | Mega Arcana Pack -> 超级秘术包 | Arcana Pack -> 秘术包
 held in hand -> 留在手牌中 | Joker -> 小丑 | give -> 给予 | chance -> 几率 | has a {C:green}#1# in #2# chance -> 有{C:green}#1#/#2#{}几率
 first hand -> 第一次出牌 | first played card -> 第一张计分牌 | self destructs -> 自毁 | if -> 如果 | sell -> 售出 | add -> 添加
@@ -334,84 +285,170 @@ TEO_ai_sys_prompt = sys_prompt
 
 local tree_sys_prompt = sys_prompt
 
-local function sanitize_translation_tree(node, expected)
-    if expected ~= nil then
-        if type(expected) == 'table' then
-            if type(node) ~= 'table' then return nil end
-
-            local res = {}
-            if TEO_is_sequence_table and TEO_is_sequence_table(expected) then
-                if not (TEO_is_sequence_table(node) and #node == #expected) then return nil end
-                for i = 1, #expected do
-                    local child = sanitize_translation_tree(node[i], expected[i])
-                    if child == nil then
-                        child = TEO_deep_copy and TEO_deep_copy(expected[i]) or expected[i]
-                    end
-                    res[i] = child
-                end
-            else
-                for k, expected_child in pairs(expected) do
-                    local child = sanitize_translation_tree(node[k], expected_child)
-                    if child == nil then
-                        child = TEO_deep_copy and TEO_deep_copy(expected_child) or expected_child
-                    end
-                    res[k] = child
-                end
-            end
-            return res
+-- 统一处理接口结果与历史缓存，只接受字符串行或 SMODS 的二维描述框。
+local function normalize_lines(value, expected)
+    if type(value) == 'string' then value = {value} end
+    if not TEO_is_sequence_table(value) then return nil end
+    local boxes = type(value[1]) == 'table'
+    if expected ~= nil and boxes ~= TEO_table_has_nested_table(expected) then return nil end
+    if boxes and expected and #expected ~= #value then return nil end
+    local lines = {}
+    for i, line in ipairs(value) do
+        if not boxes and type(line) == 'string' then
+            lines[i] = line
+        elseif boxes and type(line) == 'table' and not TEO_table_has_nested_table(line) then
+            lines[i] = normalize_lines(line, expected and expected[i])
+            if not lines[i] then return nil end
+        else
+            return nil
         end
-
-        if type(expected) == 'string' then
-            if type(node) == 'string' then return node end
-            if type(node) == 'number' or type(node) == 'boolean' then return tostring(node) end
-            return expected
-        end
-
-        if type(expected) == 'number' or type(expected) == 'boolean' then
-            if type(node) == type(expected) then return node end
-            return expected
-        end
-
-        return expected
     end
+    return lines
+end
 
-    if type(node) == 'string' then return node end
-    if type(node) == 'number' or type(node) == 'boolean' then return node end
-    if type(node) ~= 'table' then return nil end
+local function needs_row_ids(text)
+    return type(text) == 'table' and (#text > 1 or type(text[1]) == 'table')
+end
 
-    local res = {}
-    if TEO_is_sequence_table and TEO_is_sequence_table(node) then
-        for i = 1, #node do
-            res[i] = sanitize_translation_tree(node[i])
+-- 原文决定每行的目标位置。行号只用于传输，不写入游戏本地化或缓存。
+local function map_description_rows(text, transform)
+    local result, index = {}, 0
+    local function row(line)
+        index = index + 1
+        return transform(line, index)
+    end
+    for i, box in ipairs(text) do
+        if type(box) == 'table' then
+            result[i] = {}
+            for j, line in ipairs(box) do result[i][j] = row(line) end
+        else
+            result[i] = row(box)
+        end
+    end
+    return result
+end
+
+local function numbered_payload(source)
+    if type(source) ~= 'table' or not needs_row_ids(source.text) then return source end
+    if not normalize_lines(source.text) then return nil end
+    local text = map_description_rows(source.text, function(line, i)
+        return '<|TEO' .. i .. '|> ' .. line
+    end)
+    local payload = TEO_deep_copy(source)
+    payload.text = text
+    return payload
+end
+
+local function row_variables(line)
+    local vars = {}
+    for variable in line:gmatch('#%d+#') do vars[#vars + 1] = variable end
+    for element in line:gmatch('element:%d+') do vars[#vars + 1] = element end
+    for element in line:gmatch('#[^#\r\n]+#') do vars[#vars + 1] = element end
+    table.sort(vars)
+    return table.concat(vars)
+end
+
+-- 有些模组直接按 text_parsed 的下标分区。即使译文被压成一维、调序或拼到
+-- 同一字符串中，也可按行号复位。旧版无行号时要求行数和每行的变量都吻合。
+local function restore_description_rows(value, expected)
+    local text = normalize_lines(value)
+    if not text then return nil, '描述结构无效' end
+    local original = TEO_collect_text_parts(expected)
+    local flat = table.concat(TEO_collect_text_parts(text), '\n'):gsub('\r\n?', '\n')
+    local rows = {}
+    if flat:find('<|TEO', 1, true) then
+        flat = flat:gsub('(<|TEO%d+|>)', '\n%1')
+        for part in flat:gmatch('[^\n]+') do
+            if part:find('%S') then
+                local id, line = part:match('^%s*<|TEO(%d+)|>%s*(.-)%s*$')
+                local i = tonumber(id)
+                if not i or i < 1 or i > #original or line:find('<|TEO', 1, true) then return nil, '行号无效' end
+                if rows[i] then return nil, '行号重复 ' .. i end
+                rows[i] = line
+            end
         end
     else
-        for k, v in pairs(node) do
-            res[k] = sanitize_translation_tree(v)
+        for line in (flat .. '\n'):gmatch('([^\n]*)\n') do rows[#rows + 1] = line end
+        if #rows < #original then
+            -- 旧缓存和 #DESC# 响应有时会省略用于排版的空行。
+            for i, line in ipairs(original) do
+                if not line:find('%S') and i <= #rows + 1 then table.insert(rows, i, line) end
+            end
+        end
+        if #rows ~= #original then return nil, ('行数不符 %d/%d'):format(#rows, #original) end
+    end
+    for i, line in ipairs(original) do
+        if not line:find('%S') then
+            rows[i] = line
+        elseif not rows[i] or not rows[i]:find('%S') then
+            return nil, '缺少描述行 ' .. i
+        elseif row_variables(line) ~= row_variables(rows[i]) then
+            return nil, '变量不符，行号 ' .. i
         end
     end
-    return res
+    return map_description_rows(expected, function(_, i) return rows[i] end)
 end
 
-local function strip_runtime_loc_metadata(node)
-    if type(node) ~= 'table' then
-        return node
-    end
-
-    local res = {}
-    for k, v in pairs(node) do
-        if k ~= 'name_parsed' and k ~= 'text_parsed' and k ~= 'unlock_parsed' then
-            res[k] = strip_runtime_loc_metadata(v)
+local function normalize_card_translation(data, expected, manual)
+    expected = type(expected) == 'table' and expected or {}
+    if type(data) == 'string' then data = {data} end
+    if type(data) ~= 'table' then return nil end
+    if TEO_is_sequence_table(data) then
+        -- 旧版纯文本数组只有在原文有名称时才拆出首行。
+        local count = #TEO_collect_text_parts(expected.text)
+        local text_only = needs_row_ids(expected.text) and (#data == count or type(data[1]) == 'table')
+        if not text_only and ((expected.name and count == 0) or (#data > 1 and (expected.name or not expected.text))) then
+            local text = {}
+            for i = 2, #data do text[#text + 1] = data[i] end
+            data = {name = data[1], text = text}
+        else
+            data = {text = data}
         end
     end
-    return res
+
+    local result = {}
+    if data.name and data.name ~= '' then
+        local name = normalize_lines(data.name)
+        if not name or TEO_table_has_nested_table(name) then return nil end
+        for _, line in ipairs(name) do
+            if line:find('<|TEO', 1, true) then return nil, 'layout', '名称中含行号' end
+        end
+        local multiline = type(expected.name) == 'table' or (not expected.name and #name > 1)
+        result.name = multiline and name or table.concat(name, ' ')
+    end
+    for _, field in ipairs({'text', 'unlock'}) do
+        local value = data[field]
+        if value and value ~= '' and not (type(value) == 'table' and not next(value)) then
+            if field == 'text' and not manual and needs_row_ids(expected.text) then
+                local detail
+                result.text, detail = restore_description_rows(value, expected.text)
+                if not result.text then return nil, 'layout', detail end
+            else
+                result[field] = normalize_lines(value, expected[field])
+            end
+            if not result[field] then return nil end
+        end
+    end
+    if not TEO_loc_has_content(result) then return nil, nil, '没有可用译文' end
+    -- 只有名称的残缺结果不能挡住整段描述的后续重试。
+    if TEO_loc_has_content({text = expected.text}) then
+        if not TEO_loc_has_content({text = result.text}) then
+            return nil, needs_row_ids(expected.text) and 'layout' or nil, '缺少描述'
+        end
+    elseif TEO_loc_has_content({unlock = expected.unlock}) and not result.unlock then
+        return nil
+    end
+    return result
 end
+
+local strip_runtime_loc_metadata = TEO_strip_runtime_loc_metadata
 
 local TERM_MEMORY = {}
 local TERM_INDEX = {}
 local TERM_LIMIT = 60
 local TERM_PROMPT_LIMIT = 20
 local TERM_SAVE_INTERVAL = 5
-local TERMS_LOADED = false
+local terms_language
 local TERMS_DIRTY = false
 local TERMS_LAST_SAVE = 0
 
@@ -438,8 +475,11 @@ local function term_has_cjk(text)
 end
 
 local function load_terms()
-    if TERMS_LOADED then return end
-    TERMS_LOADED = true
+    local language = TEO_get_cur_language() or 'zh_CN'
+    if terms_language == language then return end
+    terms_language = language
+    TERM_MEMORY, TERM_INDEX = {}, {}
+    TERMS_DIRTY, TERMS_LAST_SAVE = false, 0
 
     local path = terms_file()
     if not path or not NFS.getInfo(path) or not TEO_read_loc_file then return end
@@ -461,6 +501,7 @@ end
 
 local function save_terms(force)
     if not TERMS_DIRTY or not TEO or not TEO.path then return end
+    if terms_language ~= (TEO_get_cur_language() or 'zh_CN') then return end
 
     local t = os.time()
     if not force and (t - TERMS_LAST_SAVE) < TERM_SAVE_INTERVAL then return end
@@ -604,6 +645,8 @@ end
 local function parse_marked_translation(text, has_name, has_text)
     if type(text) ~= 'string' or text == "" then return nil end
 
+    -- 接口偶尔把两个分段标记和正文合并到同一行。
+    text = text:gsub('#DESC#', '\n#DESC#')
     local name, lines = nil, {}
     local section = nil
     for line in text:gmatch('[^\r\n]+') do
@@ -637,45 +680,17 @@ local function parse_marked_translation(text, has_name, has_text)
     if name and name ~= "" then
         return { name = name, text = lines }
     end
-    return lines
+    return { text = lines }
 end
 
-local function encode_ai_source_payload(source_payload, preserve_structure)
-    if preserve_structure then
-        local clean_payload = strip_runtime_loc_metadata(source_payload)
-        local ok, encoded = pcall(json.encode, clean_payload)
-        if ok and type(encoded) == 'string' and encoded ~= "" then
-            return encoded
-        end
-        return nil, encoded
-    end
-
+local function encode_ai_source_payload(source_payload)
     if type(source_payload) == 'string' then
         return source_payload
     end
-
-    if type(source_payload) == 'table' then
-        local parts = {}
-        if source_payload.name ~= nil then
-            TEO_collect_text_parts(source_payload.name, parts)
-        end
-        if source_payload.text ~= nil then
-            TEO_collect_text_parts(source_payload.text, parts)
-        end
-        if source_payload.unlock ~= nil then
-            TEO_collect_text_parts(source_payload.unlock, parts)
-        end
-        local source_text = table.concat(parts, "\n")
-        if source_text ~= "" then
-            return source_text
-        end
-    end
-
-    local text = tostring(source_payload or "")
-    if text ~= "" then
-        return text
-    end
-    return nil, "empty payload"
+    if not TEO_loc_has_content(source_payload) then return nil, 'empty payload' end
+    local ok, encoded = pcall(json.encode, strip_runtime_loc_metadata(source_payload))
+    if not ok then return nil, encoded end
+    return encoded
 end
 
 local function pack_ai_cache_entry(content, preserve_structure)
@@ -714,13 +729,18 @@ local function resolve_actual_set_key(set_key)
     return localization_set_map[set_key] or set_key
 end
 
-TEO_ai_runtime_override_sources = TEO_ai_runtime_override_sources or {}
+-- 按条目跟踪，而非永久标记 mod/set/key。重载语言包后同一个 key 可能已是人工译文。
+local runtime_ai_entries = setmetatable({}, { __mode = 'k' })
 
-local function mark_runtime_override_source(mod_id, set_key, card_key, source)
-    if not mod_id or not set_key or not card_key then return end
-    TEO_ai_runtime_override_sources[mod_id] = TEO_ai_runtime_override_sources[mod_id] or {}
-    TEO_ai_runtime_override_sources[mod_id][set_key] = TEO_ai_runtime_override_sources[mod_id][set_key] or {}
-    TEO_ai_runtime_override_sources[mod_id][set_key][card_key] = source or 'ai'
+local function mark_runtime_override_source(entry, source)
+    if source == 'ai' or source == 'cache' then
+        runtime_ai_entries[entry] = TEO_deep_copy({name = entry.name, text = entry.text, unlock = entry.unlock})
+    end
+end
+
+function TEO_is_runtime_ai_entry(entry)
+    local snapshot = runtime_ai_entries[entry]
+    return snapshot and TEO_loc_equals(entry, snapshot)
 end
 
 --- 计算简单哈希
@@ -739,10 +759,13 @@ end
 --- 文件格式: return { descriptions = { [set_key] = { [card_key] = { __teo_shape = 'tree'|'flat', __teo_content = ... } } } }
 local function load_ai_card_cache(mod_id)
     if not TEO or not TEO.path or not mod_id then return end
+    local lang = TEO_get_cur_language() or 'zh_CN'
+    if cache_language ~= lang then
+        AI_CARD_CACHE, cache_language = {}, lang
+    end
     if AI_CARD_CACHE[mod_id] then return end -- 已加载
 
     AI_CARD_CACHE[mod_id] = {}
-    local lang = TEO_get_cur_language and TEO_get_cur_language() or 'zh_CN'
     local cache_file = TEO.path .. 'impl/ai/' .. mod_id .. '/' .. lang .. '.lua'
 
     -- 如果新格式文件不存在，尝试从旧格式迁移
@@ -866,32 +889,36 @@ local function persist_ai_card_cache(mod_id, log_set_key, log_card_key)
     end
 end
 
-local function save_ai_card_cache(mod_id, set_key, card_key, content, preserve_structure)
+local function save_ai_card_cache(mod_id, set_key, card_key, content, preserve_structure, dirty_mods)
     if not TEO or not TEO.path or not mod_id or not set_key or not card_key then return end
 
     -- 更新内存缓存
-    AI_CARD_CACHE[mod_id] = AI_CARD_CACHE[mod_id] or {}
+    load_ai_card_cache(mod_id)
     AI_CARD_CACHE[mod_id][set_key] = AI_CARD_CACHE[mod_id][set_key] or {}
     AI_CARD_CACHE[mod_id][set_key][card_key] = pack_ai_cache_entry(content, preserve_structure == true)
 
-    return persist_ai_card_cache(mod_id, set_key, card_key)
+    if dirty_mods then
+        dirty_mods[mod_id] = true
+    else
+        persist_ai_card_cache(mod_id, set_key, card_key)
+    end
 end
 
 -- 获取卡片的AI翻译缓存
-function TEO_get_ai_card_translation(mod_id, set_key, card_key)
+function TEO_get_ai_card_translation(mod_id, set_key, card_key, expected)
     if not mod_id or not set_key or not card_key then return nil end
 
     -- 确保缓存已加载
-    if not AI_CARD_CACHE[mod_id] then
-        load_ai_card_cache(mod_id)
-    end
+    load_ai_card_cache(mod_id)
 
     if AI_CARD_CACHE[mod_id] and
         AI_CARD_CACHE[mod_id][set_key] and
         AI_CARD_CACHE[mod_id][set_key][card_key] then
         local entry = AI_CARD_CACHE[mod_id][set_key][card_key]
         if type(entry) == 'table' and entry.__teo_content ~= nil then
-            return entry.__teo_content, entry.__teo_shape == 'tree'
+            -- 旧缓存可能因 *_parsed 被误标为 tree，按实际内容验证，不丢弃可用的译文。
+            local content = normalize_card_translation(entry.__teo_content, expected)
+            if content then return content, TEO_loc_translation_uses_tree(content) end
         end
     end
 
@@ -925,9 +952,7 @@ end
 function TEO_clear_ai_card_translation(mod_id, set_key, card_key)
     if not TEO or not TEO.path or not mod_id or not set_key or not card_key then return false end
 
-    if not AI_CARD_CACHE[mod_id] then
-        load_ai_card_cache(mod_id)
-    end
+    load_ai_card_cache(mod_id)
 
     if not AI_CARD_CACHE[mod_id] or not AI_CARD_CACHE[mod_id][set_key] or
         AI_CARD_CACHE[mod_id][set_key][card_key] == nil then
@@ -992,113 +1017,41 @@ function TEO_retranslate_last_hovered_card()
     return queued == true
 end
 
---- 解析 AI 返回内容
--- 优先尝试 JSON 解析，失败则回退到行解析
+-- 只解开已知的包装，最多额外解码一次，避免按猜测修补不完整的 JSON。
+local function decode_translation_json(content)
+    local clean = content:gsub('^%s*```[Jj][Ss][Oo][Nn]', ''):gsub('^%s*```', ''):gsub('```%s*$', '')
+    clean = TEO_trim_string(clean)
+    local ok, data = pcall(json.decode, clean)
+    if ok and type(data) == 'string' and (data:match('^%s*%{%s*"') or data:match('^%s*%[%s*"')) then
+        clean = TEO_trim_string(data)
+        ok, data = pcall(json.decode, clean)
+    end
+    return ok, data, clean
+end
+
 local function parse_ai_response(content, preserve_structure, expected_shape)
-    if not content or content == "" then return nil end
-
-    -- 1. 尝试 JSON 解析
-    -- 移除可能存在的 Markdown 代码块标签和首尾空白
-    local clean_json = content:gsub("^%s*```json", ""):gsub("^%s*```", ""):gsub("```%s*$", ""):gsub("^%s*(.-)%s*$", "%1")
-    local success, data = pcall(json.decode, clean_json)
-
-    if success and type(data) == 'table' then
-        if preserve_structure then
-            return sanitize_translation_tree(data, strip_runtime_loc_metadata(expected_shape or data))
-        else
-            -- 规范化输出格式
-            local res = {
-                name = data.name and tostring(data.name) or nil,
-                text = {}
-            }
-
-            if type(data.text) == 'table' then
-                for i = 1, #data.text do
-                    table.insert(res.text, tostring(data.text[i]))
-                end
-            elseif type(data.text) == 'string' then
-                table.insert(res.text, data.text)
-            end
-
-            -- 如果既没名字也没描述，说明解析虽然成功但数据没用
-            if res.name or #res.text > 0 then
-                return res
-            end
+    local layout_failure = needs_row_ids(expected_shape and expected_shape.text) and 'layout' or nil
+    if type(content) ~= 'string' then return nil, layout_failure, '响应不是文本' end
+    local success, data, clean = decode_translation_json(content)
+    if success then
+        if type(data) == 'table' and type(data.cards) == 'table' and #data.cards == 1 then
+            data = data.cards[1]
         end
-    end
-
-    if preserve_structure then
-        return nil
-    end
-
-    -- 2. 回退到旧的行解析逻辑 (为了兼容性和容错)
-    local lines = {}
-    for line in content:gmatch("[^\r\n]+") do
-        table.insert(lines, line)
-    end
-
-    if #lines == 0 then return nil end
-    if #lines == 1 then return lines[1] end
-    return lines
-end
-
---- 深拷贝辅助函数
-local function deep_copy(obj)
-    if type(obj) ~= 'table' then return obj end
-    local res = setmetatable({}, getmetatable(obj))
-    for k, v in pairs(obj) do res[k] = deep_copy(v) end
-    return res
-end
-
-local function deep_equal(lhs, rhs)
-    if lhs == rhs then
-        return true
-    end
-    if type(lhs) ~= type(rhs) then
-        return false
-    end
-    if type(lhs) ~= 'table' then
-        return false
-    end
-
-    local seen = {}
-    for k, v in pairs(lhs) do
-        if not deep_equal(v, rhs[k]) then
-            return false
+        if type(data) == 'string' and data:find('#DESC#', 1, true) then
+            data = parse_marked_translation(data)
         end
-        seen[k] = true
+    elseif clean:match('^%{%s*"') or clean:match('^%[%s*"') then
+        return nil, layout_failure, '译文 JSON 损坏'
+    elseif clean:find('#NAME#', 1, true) or clean:find('#DESC#', 1, true) then
+        data = parse_marked_translation(clean)
+    elseif preserve_structure then
+        return nil, layout_failure, '缺少结构化译文'
+    else
+        data = {}
+        for line in clean:gmatch('[^\r\n]+') do data[#data + 1] = line end
     end
-
-    for k in pairs(rhs) do
-        if not seen[k] then
-            return false
-        end
-    end
-
-    return true
-end
-
-local function runtime_loc_has_parsed_fields(loc_data)
-    if type(loc_data) ~= 'table' then
-        return false
-    end
-    if loc_data.name ~= nil and type(loc_data.name_parsed) ~= 'table' then
-        return false
-    end
-    if loc_data.text ~= nil and type(loc_data.text_parsed) ~= 'table' then
-        return false
-    end
-    if loc_data.unlock ~= nil and type(loc_data.unlock_parsed) ~= 'table' then
-        return false
-    end
-    return true
-end
-
-local function should_skip_ai_override(current_loc, next_loc)
-    if type(current_loc) ~= 'table' or not runtime_loc_has_parsed_fields(current_loc) then
-        return false
-    end
-    return deep_equal(strip_runtime_loc_metadata(current_loc), strip_runtime_loc_metadata(next_loc))
+    local translated, reason, detail = normalize_card_translation(data, expected_shape)
+    return translated, reason or (not translated and layout_failure or nil), detail
 end
 
 local function rebuild_loc_parsed_lines(lines)
@@ -1110,9 +1063,9 @@ local function rebuild_loc_parsed_lines(lines)
     for i = 1, #lines do
         local line = lines[i]
         if type(line) == 'table' then
-            parsed[#parsed + 1] = rebuild_loc_parsed_lines(line)
+            parsed[i] = rebuild_loc_parsed_lines(line)
         else
-            parsed[#parsed + 1] = loc_parse_string(tostring(line or ""))
+            parsed[i] = TEO_parse_loc_line(tostring(line or ""))
         end
     end
     return parsed
@@ -1125,7 +1078,7 @@ local function rebuild_loc_parsed_field(value)
     if type(value) == 'table' then
         return rebuild_loc_parsed_lines(value)
     end
-    return { loc_parse_string(tostring(value or "")) }
+    return { TEO_parse_loc_line(tostring(value or "")) }
 end
 
 local function sync_runtime_loc_parsed_fields(loc_data)
@@ -1143,54 +1096,51 @@ local function sync_runtime_loc_parsed_fields(loc_data)
     return loc_data
 end
 
-refresh_hovered_card_popup = function(completed_ids)
-    if REFRESHING_HOVERED_POPUP then
-        return false, "已有刷新正在执行"
-    end
+local function refresh_hovered_card_popup(completed)
+    if REFRESHING_HOVERED_POPUP or TEO_suspend_ai_resolve then return end
+    local controller = G and G.CONTROLLER
+    local target = controller and controller.hovering and controller.hovering.target
+    if not target or target.REMOVED or not target.config or not target.children then return end
+    local old_popup = target.children.h_popup
+    if not old_popup or old_popup.REMOVED then return end
 
-    local target = G and G.CONTROLLER and G.CONTROLLER.hovering and G.CONTROLLER.hovering.target or nil
-    if not target then
-        return false, "当前没有悬停目标"
+    local config = target.config
+    local old_ui, old_def, old_config = target.ability_UIBox_table, config.h_popup, config.h_popup_config
+    local targets = popup_targets[old_def] or popup_targets[old_ui]
+    if not targets then return end
+    local matches = false
+    for id, update in pairs(completed) do
+        if targets[id] ~= nil and targets[id] ~= update then matches = true; break end
     end
-    if target.REMOVED then
-        return false, "当前悬停目标已被移除"
-    end
-    if type(target.is) ~= 'function' or not target:is(Card) then
-        return false, "当前悬停目标不是 Card"
-    end
-    if not target.config or not target.config.center or not target.generate_UIBox_ability_table then
-        return false, "当前 Card 缺少 center 或弹窗生成函数"
-    end
-
-    local center = target.config.center
-    local target_key = center.key or target.config.center_key or "unknown"
-    local target_mod = center.mod and center.mod.id or center.mod_id or "unknown"
-    local target_label = tostring(target_mod) .. "." .. tostring(center.set or target.ability and target.ability.set or "unknown") ..
-        "." .. tostring(target_key)
-    local completed_label = type(completed_ids) == 'table' and #completed_ids > 0 and
-        table.concat(completed_ids, ", ") or "unknown"
-    TEO_dbg_print("[TEOcean AI] 刷新目标:", target_label, "翻译完成:", completed_label)
+    if not matches then return end
 
     REFRESHING_HOVERED_POPUP = true
     TEO_suspend_ai_resolve = true
-    local ok, result = pcall(function()
-        target.ability_UIBox_table = target:generate_UIBox_ability_table()
-        target.config.h_popup = G.UIDEF.card_h_popup(target)
-        target.config.h_popup_config = target:align_h_popup()
-
-        if target.children and target.children.h_popup then
-            target.children.h_popup:remove()
-            target.children.h_popup = nil
+    local ok, err = pcall(function()
+        local args = targets.blind
+        if args then
+            config.h_popup = create_UIBox_blind_popup(args.blind, args.discovered, args.vars)
+        else
+            target.ability_UIBox_table = target:generate_UIBox_ability_table()
+            config.h_popup = G.UIDEF.card_h_popup(target)
+            config.h_popup_config = target:align_h_popup()
         end
+        -- Node.hover 只在 h_popup 为空时创建。新弹窗建好再移除旧弹窗。
+        target.children.h_popup = nil
         Node.hover(target)
-        return true
+        assert(target.children.h_popup, '未生成弹窗')
     end)
     TEO_suspend_ai_resolve = false
     REFRESHING_HOVERED_POPUP = false
-    if not ok then
-        error(("刷新目标 %s 失败: %s"):format(target_label, tostring(result)), 0)
+    if ok then
+        old_popup:remove()
+    else
+        local partial = target.children.h_popup
+        target.ability_UIBox_table, config.h_popup, config.h_popup_config = old_ui, old_def, old_config
+        target.children.h_popup = old_popup
+        if partial and partial ~= old_popup then pcall(partial.remove, partial) end
+        print('[TEOcean AI] 刷新悬停弹窗失败，保留原弹窗:', tostring(err))
     end
-    return result == true, target_label
 end
 
 --- 将翻译结果应用到游戏内存 (Runtime Override)
@@ -1203,7 +1153,7 @@ function TEO_apply_ai_override(mod_id, set_key, card_key, translated_content, pr
             card_key, "Source:", source)
     end
 
-    if not G.localization or not G.localization.descriptions then return end
+    if not G or not G.localization or not G.localization.descriptions then return end
 
     local actual_set_key = resolve_actual_set_key(set_key)
 
@@ -1223,201 +1173,36 @@ function TEO_apply_ai_override(mod_id, set_key, card_key, translated_content, pr
         end
     end
 
-    local target_set = G.localization.descriptions[actual_set_key]
-    if not target_set then
-        -- 如果 Set 不存在，创建它
-        G.localization.descriptions[actual_set_key] = {}
-        target_set = G.localization.descriptions[actual_set_key]
-        if TEO_dbg_print then TEO_dbg_print("[TEOcean AI Check] 创建新 Set:", actual_set_key) end
+    local descriptions = G.localization.descriptions
+    local target_set = descriptions[actual_set_key] or {}
+    local current = target_set[card_key]
+    local expected = expected_shape or current
+    if source == 'manual' then
+        -- 人工翻译可自行调整行数及分框。
+        expected = translated_content
+    elseif type(current) == 'table' and type(expected) == 'table' and needs_row_ids(current.text)
+        and needs_row_ids(expected.text) and (TEO_table_has_nested_table(current.text) or TEO_table_has_nested_table(expected.text)) then
+        -- 前面已排除人工译文，保留模组实际使用的分区，包括加载后重新分框的情况。
+        expected = current
     end
+    local translated = normalize_card_translation(translated_content, expected, source == 'manual')
+    if not translated then return false, 'invalid' end
 
-    local target_card_loc = target_set[card_key]
-
-    if not target_card_loc then
-        if TEO_dbg_print then TEO_dbg_print("[TEOcean AI Check] 目标 Card Key 不存在，创建新条目:", card_key) end
-        -- 创建新的本地化条目（用于没有本地化文件的 mod）
-        target_card_loc = {}
-        target_set[card_key] = target_card_loc
+    -- 只替换实际翻译过的字段，保留 mod 的扩展数据。这里不能写入
+    -- TEO_localization_backup：那是运行时语言包独有的可逆补丁快照。
+    local updated = {}
+    if type(current) == 'table' then
+        for k, v in pairs(current) do updated[k] = v end
     end
-
-    -- 备份（使用实际的 set key）
-    TEO_localization_backup = TEO_localization_backup or {}
-    TEO_localization_backup[mod_id] = TEO_localization_backup[mod_id] or { descriptions = {} }
-
-    if not TEO_localization_backup[mod_id].descriptions[actual_set_key] then
-        TEO_localization_backup[mod_id].descriptions[actual_set_key] = {}
+    for k, v in pairs(translated) do updated[k] = v end
+    sync_runtime_loc_parsed_fields(updated)
+    -- 原始字符串相同并不代表游戏读取的 *_parsed 也相同。
+    if TEO_deep_equal(current, updated) then
+        return false, 'unchanged'
     end
-
-    if not TEO_localization_backup[mod_id].descriptions[actual_set_key][card_key] then
-        TEO_localization_backup[mod_id].descriptions[actual_set_key][card_key] = deep_copy(target_card_loc)
-    end
-
-    if preserve_structure == nil then
-        preserve_structure = type(translated_content) == 'table' and TEO_loc_translation_uses_tree and
-            TEO_loc_translation_uses_tree(translated_content)
-    else
-        preserve_structure = preserve_structure == true
-    end
-
-    if preserve_structure then
-        local has_target_shape = type(target_card_loc) == 'table' and next(target_card_loc) ~= nil
-        local clean_target_card_loc = strip_runtime_loc_metadata(target_card_loc)
-        local clean_shape_source = strip_runtime_loc_metadata(expected_shape or (has_target_shape and clean_target_card_loc or translated_content))
-        local clean_translated_content = strip_runtime_loc_metadata(translated_content)
-        local tree_loc = sanitize_translation_tree(clean_translated_content, clean_shape_source)
-        if not tree_loc then
-            if TEO_dbg_print then
-                TEO_dbg_print("[TEOcean AI] 结构化翻译结构不匹配，跳过:", mod_id, set_key, card_key)
-            end
-            return false
-        end
-
-        sync_runtime_loc_parsed_fields(tree_loc)
-        if should_skip_ai_override(target_card_loc, tree_loc) then
-            mark_runtime_override_source(mod_id, actual_set_key, card_key, source)
-            if TEO_dbg_print then
-                TEO_dbg_print("[TEOcean AI] Override 未变化，跳过刷新:", mod_id, actual_set_key, card_key)
-            end
-            return false
-        end
-        G.localization.descriptions[actual_set_key][card_key] = tree_loc
-        mark_runtime_override_source(mod_id, actual_set_key, card_key, source)
-
-        TEO_dbg_print(("[TEOcean AI] Applied Tree Translation for key: %s"):format(tostring(card_key)))
-        TEO_request_localization_refresh(mod_id, set_key, card_key)
-        return true
-    end
-
-    -- 应用翻译
-    local new_loc_data = deep_copy(target_card_loc)
-
-    -- 辅助函数：确保是字符串
-    local function ensure_string(val)
-        if type(val) == 'string' then return val end
-        if type(val) == 'number' then return tostring(val) end
-        if type(val) == 'table' then
-            -- 如果是 table，尝试 concat（使用ipairs保持顺序）
-            local parts = {}
-            if #val > 0 then
-                -- 数组类型
-                for i = 1, #val do
-                    table.insert(parts, tostring(val[i]))
-                end
-            else
-                -- map类型，按key排序
-                local keys = {}
-                for k in pairs(val) do table.insert(keys, k) end
-                table.sort(keys)
-                for _, k in ipairs(keys) do
-                    table.insert(parts, tostring(val[k]))
-                end
-            end
-            return table.concat(parts, " ")
-        end
-        if val == nil then return "" end
-        return tostring(val)
-    end
-
-    -- 辅助函数：确保text是正确的table格式
-    local function ensure_text_table(val)
-        if type(val) == 'string' then
-            return { val }
-        elseif type(val) == 'table' then
-            -- 确保所有元素都是字符串
-            local result = {}
-            if #val > 0 then
-                for i = 1, #val do
-                    table.insert(result, ensure_string(val[i]))
-                end
-            else
-                for _, v in pairs(val) do
-                    table.insert(result, ensure_string(v))
-                end
-            end
-            return result
-        else
-            return { tostring(val) }
-        end
-    end
-
-    if type(translated_content) == 'string' then
-        -- 纯字符串：更新描述，保留原名
-        new_loc_data.text = { translated_content }
-        if new_loc_data.name then
-            new_loc_data.name = ensure_string(new_loc_data.name)
-        end
-    elseif type(translated_content) == 'table' then
-        if translated_content.name or translated_content.text then
-            -- 结构化对象 (JSON 解析结果)
-            if translated_content.name and translated_content.name ~= "" then
-                new_loc_data.name = ensure_string(translated_content.name)
-            end
-            if translated_content.text and type(translated_content.text) == 'table' and #translated_content.text > 0 then
-                new_loc_data.text = ensure_text_table(translated_content.text)
-            end
-        else
-            -- 纯文本行数组 (旧逻辑迁移)
-            local lines = translated_content
-            -- 尝试分离 Name
-            if #lines > 1 then
-                -- 第一行作为 Name，必须确保是 String
-                new_loc_data.name = ensure_string(lines[1])
-
-                local new_text = {}
-                for i = 2, #lines do
-                    table.insert(new_text, ensure_string(lines[i]))
-                end
-                new_loc_data.text = new_text
-            else
-                -- 只有一行，赋给 text
-                new_loc_data.text = ensure_text_table(lines)
-                -- 保留原有name并确保是字符串
-                if new_loc_data.name then
-                    new_loc_data.name = ensure_string(new_loc_data.name)
-                end
-            end
-        end
-    end
-
-    -- 三重保险：最终检查，强制确保 name 是字符串
-    if new_loc_data.name then
-        if type(new_loc_data.name) ~= 'string' then
-            new_loc_data.name = ensure_string(new_loc_data.name)
-            print("[TEOcean AI] 警告：name字段不是字符串，已强制转换:", card_key)
-        end
-    end
-
-    -- 确保text是正确格式的table
-    if new_loc_data.text then
-        if type(new_loc_data.text) ~= 'table' then
-            new_loc_data.text = { ensure_string(new_loc_data.text) }
-        else
-            -- 确保所有text元素都是字符串
-            for i = 1, #new_loc_data.text do
-                if type(new_loc_data.text[i]) ~= 'string' then
-                    new_loc_data.text[i] = ensure_string(new_loc_data.text[i])
-                end
-            end
-        end
-    end
-
-    -- 内存修改（使用实际的 set key）
-    sync_runtime_loc_parsed_fields(new_loc_data)
-    if should_skip_ai_override(target_card_loc, new_loc_data) then
-        mark_runtime_override_source(mod_id, actual_set_key, card_key, source)
-        if TEO_dbg_print then
-            TEO_dbg_print("[TEOcean AI] Override 未变化，跳过刷新:", mod_id, actual_set_key, card_key)
-        end
-        return false
-    end
-    G.localization.descriptions[actual_set_key][card_key] = new_loc_data
-    mark_runtime_override_source(mod_id, actual_set_key, card_key, source)
-
-    -- 打印日志到后台 (Console)
-    TEO_dbg_print(("[TEOcean AI] Applied Translation for key: %s \nName: %s"):format(tostring(card_key),
-        tostring(new_loc_data.name)))
-
-    -- 刷新（批量延迟）
+    descriptions[actual_set_key] = target_set
+    target_set[card_key] = updated
+    mark_runtime_override_source(updated, source)
     TEO_request_localization_refresh(mod_id, set_key, card_key)
     return true
 end
@@ -1432,8 +1217,18 @@ local function term_from_value(value)
     return nil
 end
 
-local function ai_commit_translation(item, parsed)
+local function ai_commit_translation(item, parsed, dirty_mods)
+    if item.language ~= (TEO_get_cur_language() or 'zh_CN') or not TEO.config.enable_ai_translation then return end
+    -- 回包时再检查一次人工翻译；先更新渲染数据，持久化或术语表失败不应阻止显示。
+    local applied, reason, manual, manual_tree = TEO_apply_ai_override(item.mod_id, item.set_key, item.card_key,
+        parsed, item.preserve_structure, item.expected_shape, 'ai')
+    if reason == 'manual_exists' then
+        TEO_apply_ai_override(item.mod_id, item.set_key, item.card_key, manual, manual_tree, item.payload, 'manual')
+        return
+    end
+    if not applied and reason ~= 'unchanged' then return end
     AI_CARD_DONE = AI_CARD_DONE + 1
+    save_ai_card_cache(item.mod_id, item.set_key, item.card_key, parsed, item.preserve_structure, dirty_mods)
 
     if type(item.payload) == 'table' and type(parsed) == 'table' then
         local src_name = term_from_value(item.payload.name)
@@ -1442,34 +1237,16 @@ local function ai_commit_translation(item, parsed)
             TEO_remember_term(src_name, dst_name)
         end
     end
-    if TEO_get_protected_manual_localization then
-        local manual_loc, manual_is_tree, manual_source = TEO_get_protected_manual_localization(
-            item.mod_id,
-            item.set_key,
-            item.card_key,
-            { source_data = item.payload }
-        )
-        if manual_loc then
-            if TEO_dbg_print then
-                TEO_dbg_print("[TEOcean AI Manager] 回调阶段检测到人工翻译，丢弃 AI 结果:", manual_source,
-                    item.mod_id, item.set_key, item.card_key)
-            end
-            TEO_apply_ai_override(item.mod_id, item.set_key, item.card_key, manual_loc, manual_is_tree, item.payload,
-                'manual')
-            return
-        end
-    end
-
-    save_ai_card_cache(item.mod_id, item.set_key, item.card_key, parsed, item.preserve_structure)
-    TEO_apply_ai_override(item.mod_id, item.set_key, item.card_key, parsed, item.preserve_structure, item.payload, 'ai')
 end
 
-ai_send_single = function(item)
+ai_send_single = function(item, retry_layout)
     local request_cfg = TEO_get_ai_request_config()
+    local prompt = build_ai_system_prompt(item.preserve_structure, item.payload_text)
+    if retry_layout then
+        prompt = prompt .. '\n上次译文的行数、行号或变量有误。逐行翻译，每行保留原有的 TEO 行号及 #数字# 变量。'
+    end
     local request_spec, build_err = TEO_build_ai_request(
-        request_cfg,
-        build_ai_system_prompt(item.preserve_structure, item.payload_text),
-        item.payload_text
+        request_cfg, prompt, item.payload_text
     )
     if not request_spec then
         PENDING_CARD_REQUESTS[item.card_id] = nil
@@ -1485,10 +1262,9 @@ ai_send_single = function(item)
         request_spec.url,
         { method = "POST", headers = request_spec.headers, data = json.encode(request_spec.body) },
         function(code, body, resp_headers)
-            PENDING_CARD_REQUESTS[item.card_id] = nil
-
             local ok, content, parse_err, parsed_data = TEO_parse_ai_response(request_spec.provider, code, body)
             if not ok then
+                PENDING_CARD_REQUESTS[item.card_id] = nil
                 print("[TEOcean AI] 请求或解析失败:", tostring(parse_err), "Code:", tostring(code), "Card:",
                     tostring(item.card_id))
                 if TEO_dbg_print and parsed_data then
@@ -1497,13 +1273,14 @@ ai_send_single = function(item)
                 return
             end
 
-            local parsed_content = parse_ai_response(content, item.preserve_structure, item.expected_shape)
-            if not parsed_content and not item.preserve_structure then
-                parsed_content = content
+            local parsed_content, reason, detail = parse_ai_response(content, item.preserve_structure, item.expected_shape)
+            if reason == 'layout' and not retry_layout and item.language == TEO_get_cur_language()
+                and TEO.config.enable_ai_translation then
+                return ai_send_single(item, true)
             end
-
-            if item.preserve_structure and not parsed_content then
-                print("[TEOcean AI] 结构化翻译解析失败:", tostring(item.card_id))
+            PENDING_CARD_REQUESTS[item.card_id] = nil
+            if not parsed_content then
+                print("[TEOcean AI] 翻译解析失败:", tostring(item.card_id), "原因:", detail or reason or '格式无效')
                 return
             end
 
@@ -1517,9 +1294,9 @@ ai_send_single = function(item)
         end,
         function(err)
             PENDING_CARD_REQUESTS[item.card_id] = nil
-            print('[TEOcean AI] 请求发起失败:', tostring(err), 'Card:', tostring(item.card_id))
+            TEO_dbg_print('[TEOcean AI] 请求未完成:', tostring(err), 'Card:', item.card_id)
         end,
-        0
+        0, item.language
     )
 end
 
@@ -1533,22 +1310,74 @@ local AI_BATCH_SYSTEM_SUFFIX = [[
 <描述第一行>
 <描述第二行>
 你必须返回 {"cards":["...", ...]}，数组长度与顺序必须和输入完全一致。
-每一项都要保持与输入完全相同的格式：#NAME# 和 #DESC# 两个标记原样保留，
+每一项都是字符串，用 JSON 转义换行。只保留输入已有的 #NAME# 和 #DESC# 段，不要补充缺省段。
 #NAME# 下面只放翻译后的卡牌名称（一行），#DESC# 下面按原文逐行放翻译后的描述，
-描述的行数不要增加也不要减少。不要输出对象，也不要输出 content 字段。
+描述的行数不要增加也不要减少。数组内不要输出对象或 content 字段。
 ]]
 
 local function ai_decode_batch_list(content)
-    if type(content) ~= 'string' or content == "" then return nil end
-    local clean = content:gsub("^%s*```json", ""):gsub("^%s*```", ""):gsub("```%s*$", ""):gsub("^%s*(.-)%s*$", "%1")
-    local ok, data = pcall(json.decode, clean)
-    if not ok or type(data) ~= 'table' then return nil end
-    if type(data.cards) == 'table' then return data.cards end
-    if #data > 0 then return data end
-    return nil
+    if type(content) ~= 'string' or content == "" then return nil, '空响应' end
+    local ok, data = decode_translation_json(content)
+    if not ok then return nil, '译文 JSON 损坏' end
+    if type(data) == 'table' then
+        local list = data.cards or data
+        if TEO_is_sequence_table(list) then return list end
+    end
+    return nil, '缺少 cards 数组'
 end
 
-local function ai_send_batch(items)
+local function release_batch(items)
+    for _, item in ipairs(items) do
+        PENDING_CARD_REQUESTS[item.card_id] = nil
+    end
+end
+
+local ai_send_batch
+
+-- 超时后只拆一次，最多三组。服务限流或不可用时不放大请求数量。
+local function split_timed_out_batch(items)
+    if not card_request_active(items[1].language) then return release_batch(items) end
+    local size = math.ceil(#items / 3)
+    print('[TEOcean AI] 批量超时，拆分重试，张数:', #items, '每组最多:', size)
+    for first = 1, #items, size do
+        local group = {}
+        for i = first, math.min(first + size - 1, #items) do group[#group + 1] = items[i] end
+        local ok, err
+        if #group == 1 then
+            ok, err = pcall(ai_send_single, group[1])
+        else
+            ok, err = pcall(ai_send_batch, group, true)
+        end
+        if not ok then
+            release_batch(group)
+            print('[TEOcean AI] 拆分请求失败:', tostring(err))
+        end
+    end
+end
+
+local function apply_batch_item(item, element, dirty_mods)
+    local parsed, reason
+    if type(element) == 'table' and type(element.content) == 'string' then
+        element = element.content
+    end
+    if type(element) == 'string' and element:match('^%s*%{%s*"') then
+        parsed, reason = parse_ai_response(element, false, item.expected_shape)
+    elseif type(element) == 'string' then
+        parsed, reason = normalize_card_translation(parse_marked_translation(element, item.has_name, item.has_text),
+            item.expected_shape)
+    elseif type(element) == 'table' and (element.name or element.text) then
+        parsed, reason = normalize_card_translation(element, item.expected_shape)
+    end
+    if not parsed or (item.has_text and not TEO_loc_has_content({text = parsed.text}))
+        or (item.has_name and not parsed.name) then
+        ai_send_single(item, reason == 'layout')
+        return
+    end
+    PENDING_CARD_REQUESTS[item.card_id] = nil
+    ai_commit_translation(item, parsed, dirty_mods)
+end
+
+ai_send_batch = function(items, already_split)
     local request_cfg = TEO_get_ai_request_config()
     local batch_cfg = {}
     for k, v in pairs(request_cfg) do batch_cfg[k] = v end
@@ -1560,16 +1389,15 @@ local function ai_send_batch(items)
         batch_body.cards[i] = items[i].content
     end
 
+    local encoded_batch = json.encode(batch_body)
     local request_spec, build_err = TEO_build_ai_request(
         batch_cfg,
-        build_ai_system_prompt(true, json.encode(batch_body)) .. AI_BATCH_SYSTEM_SUFFIX,
-        json.encode(batch_body)
+        build_ai_system_prompt(true, encoded_batch) .. AI_BATCH_SYSTEM_SUFFIX,
+        encoded_batch
     )
     if not request_spec then
         print("[TEOcean AI] 构建批量请求失败:", tostring(build_err))
-        for i = 1, #items do
-            ai_send_single(items[i])
-        end
+        release_batch(items)
         return
     end
 
@@ -1581,77 +1409,110 @@ local function ai_send_batch(items)
         request_spec.url,
         { method = "POST", headers = request_spec.headers, data = json.encode(request_spec.body) },
         function(code, body, resp_headers)
+            if not card_request_active(items[1].language) then return release_batch(items) end
             local ok, content, parse_err, parsed_data = TEO_parse_ai_response(request_spec.provider, code, body)
-            local list = ok and ai_decode_batch_list(content) or nil
-            local need_fallback = false
-
+            local list, detail
+            if ok then list, detail = ai_decode_batch_list(content) end
             if not ok then
                 print("[TEOcean AI] 批量请求失败:", tostring(parse_err), "Code:", tostring(code), "Cards:", #items)
                 if TEO_dbg_print and parsed_data then
                     TEO_dbg_print("[TEOcean AI] 原始错误响应:", parsed_data)
                 end
-                need_fallback = tonumber(code) == 200
-            elseif not list or #list ~= #items then
-                print("[TEOcean AI] 批量结果数量不匹配:", tostring(list and #list or 'nil'), "/", tostring(#items))
-                need_fallback = true
-            end
-
-            if need_fallback then
-                for i = 1, #items do
-                    ai_send_single(items[i])
-                end
-                return
-            end
-
-            for i = 1, #items do
-                local item = items[i]
-                local element = list[i]
-                local parsed = nil
-
-                if type(element) == 'string' then
-                    parsed = parse_marked_translation(element, item.has_name, item.has_text)
-                elseif type(element) == 'table' then
-                    if type(element.content) == 'string' then
-                        parsed = parse_marked_translation(element.content, item.has_name, item.has_text)
+                if tonumber(code) ~= 200 then
+                    if not already_split and (tonumber(code) == 408 or tonumber(code) == 504) then
+                        split_timed_out_batch(items)
                     else
-                        parsed = parse_ai_response(json.encode(element), false, nil)
+                        release_batch(items)
                     end
+                    return
                 end
+            elseif not list or #list ~= #items then
+                print('[TEOcean AI] 批量结果无效:', detail or ('数量不匹配 %d/%d'):format(#list, #items), '降级逐卡请求')
+                list = nil
+            end
 
-                if parsed then
+            local dirty_mods = {}
+            for i, item in ipairs(items) do
+                local applied, err = pcall(apply_batch_item, item, list and list[i], dirty_mods)
+                if not applied then
                     PENDING_CARD_REQUESTS[item.card_id] = nil
-                    ai_commit_translation(item, parsed)
-                else
-                    print("[TEOcean AI] 批量结果中单卡解析失败，改为单卡重试:", tostring(item.card_id))
-                    ai_send_single(item)
+                    print('[TEOcean AI] 处理单卡异常:', item.card_id, tostring(err))
                 end
             end
+            -- 同一批次对每个 mod 只序列化、落盘一次。
+            for mod_id in pairs(dirty_mods) do persist_ai_card_cache(mod_id) end
         end,
         function(err)
-            print('[TEOcean AI] 批量请求发起失败:', tostring(err), 'Cards:', #items)
-            for i = 1, #items do
-                PENDING_CARD_REQUESTS[items[i].card_id] = nil
-            end
+            if err == 'timeout' and not already_split then return split_timed_out_batch(items) end
+            release_batch(items)
         end,
-        1
+        1, items[1].language
     )
 end
 
 ai_batch_flush = function()
-    local items = AI_BATCH_PENDING
+    local items = {}
+    for _, item in ipairs(AI_BATCH_PENDING) do
+        if card_request_active(item.language) then
+            items[#items + 1] = item
+        else
+            PENDING_CARD_REQUESTS[item.card_id] = nil
+        end
+    end
     AI_BATCH_PENDING = {}
-    AI_BATCH_STARTED = nil
-    AI_BATCH_LAST_ADD = nil
+    batch_age, batch_quiet = 0, 0
     if #items == 0 then return end
 
     if TEO_dbg_print then
         TEO_dbg_print("[TEOcean AI Manager] 攒批结束，本次合并", #items, "张卡")
     end
 
+    local ok, err
     if #items == 1 then
-        ai_send_single(items[1])
+        ok, err = pcall(ai_send_single, items[1])
     else
-        ai_send_batch(items)
+        ok, err = pcall(ai_send_batch, items)
+    end
+    if not ok then
+        release_batch(items)
+        print('[TEOcean AI] 构建请求异常:', tostring(err))
+    end
+end
+
+-- 游戏切场景会清空事件队列，暂停会停掉 TOTAL 时钟。用 Game:update 的真实
+-- 帧间隔处理这两个短倒计时，避免丢失事件后整批请求或后续刷新永久卡住。
+local stall_check = 0
+local function update_translations(dt)
+    if #AI_BATCH_PENDING > 0 then
+        batch_age, batch_quiet = batch_age + dt, batch_quiet + dt
+        if batch_quiet >= AI_BATCH_PROBE or batch_age >= AI_BATCH_WINDOW then ai_batch_flush() end
+    end
+    if AI_INFLIGHT > 0 then
+        stall_check = stall_check + dt
+        if stall_check >= 1 then
+            stall_check = 0
+            ai_release_stalled_slots()
+        end
+    end
+    if refresh_remaining then
+        refresh_remaining = refresh_remaining - dt
+        if refresh_remaining <= 0 then
+            local completed = LOC_REFRESH_CONTEXTS
+            LOC_REFRESH_CONTEXTS, refresh_remaining = {}, nil
+            refresh_hovered_card_popup(completed)
+        end
+    end
+end
+
+if Game and Game.update then
+    local update_ref = Game.update
+    Game.update = function(self, dt)
+        local result = update_ref(self, dt)
+        if refresh_remaining or #AI_BATCH_PENDING > 0 or AI_INFLIGHT > 0 then
+            local ok, err = pcall(update_translations, dt)
+            if not ok then print('[TEOcean AI] 更新翻译异常:', tostring(err)) end
+        end
+        return result
     end
 end
 
@@ -1685,7 +1546,7 @@ local AI_TEXT_BATCH_SUFFIX = [[
 输入是一个 JSON 对象 {"cards":["文本1","文本2", ...]}，每一项是一段游戏界面文本，
 例如按钮名、选项名、提示语、计数文本、成就名、卡组名等。
 你必须返回 {"cards":["译文1","译文2", ...]}，数组长度与顺序必须和输入完全一致，
-逐项翻译成简体中文。不要合并、拆分或省略任何一项，不要输出对象，也不要输出 content 字段。
+逐项翻译成简体中文。不要合并、拆分或省略任何一项，数组内不要输出对象或 content 字段。
 ]]
 
 function TEO_request_text_batch(texts, on_done, on_error)
@@ -1733,7 +1594,7 @@ function TEO_request_text_batch(texts, on_done, on_error)
                     return
                 end
             end
-            if on_done then pcall(on_done, list) end
+            if on_done then on_done(list) end
         end,
         function(err)
             if on_error then pcall(on_error, tostring(err)) end
@@ -1774,26 +1635,13 @@ function TEO_request_ai_translation(source_payload, mod_id, set_key, card_key, p
         end
     end
 
-    local request_payload, payload_err = encode_ai_source_payload(source_payload, preserve_structure)
-    if not request_payload or request_payload == "" then
-        if TEO_dbg_print then
-            TEO_dbg_print("[TEOcean AI] 生成请求负载失败:", tostring(payload_err), mod_id, set_key, card_key)
-        end
-        return false
-    end
-
     -- 生成卡片唯一标识
     local card_id = get_ai_card_id(mod_id, set_key, card_key)
 
-    -- 0. 预加载该 mod 的缓存
-    if not AI_CARD_CACHE[mod_id] then
-        load_ai_card_cache(mod_id)
-    end
-
     -- 1. 检查卡牌级缓存
     if not force_refresh then
-        local cached, cached_is_tree = TEO_get_ai_card_translation(mod_id, set_key, card_key)
-        if cached and (preserve_structure == cached_is_tree) then
+        local cached, cached_is_tree = TEO_get_ai_card_translation(mod_id, set_key, card_key, source_payload)
+        if cached then
             if TEO_dbg_print then TEO_dbg_print("[TEOcean AI Manager] 命中卡片缓存:", card_id) end
             TEO_apply_ai_override(mod_id, set_key, card_key, cached, cached_is_tree, source_payload, 'cache')
             return true
@@ -1812,18 +1660,28 @@ function TEO_request_ai_translation(source_payload, mod_id, set_key, card_key, p
         return false
     end
 
+    local outbound = numbered_payload(source_payload)
+    local request_payload, payload_err = encode_ai_source_payload(outbound)
+    if not request_payload or request_payload == "" then
+        if TEO_dbg_print then
+            TEO_dbg_print("[TEOcean AI] 生成请求负载失败:", tostring(payload_err), mod_id, set_key, card_key)
+        end
+        return false
+    end
+
     PENDING_CARD_REQUESTS[card_id] = true
     if TEO_dbg_print then
         TEO_dbg_print("[TEOcean AI Manager] 加入攒批队列:", card_id)
     end
 
     local batch_text, has_name, has_text
-    if not preserve_structure then
-        batch_text, has_name, has_text = build_batch_card_text(source_payload)
+    if not preserve_structure and not (type(source_payload) == 'table' and source_payload.unlock) then
+        batch_text, has_name, has_text = build_batch_card_text(outbound)
     end
 
     ai_batch_add({
         card_id = card_id,
+        language = TEO_get_cur_language() or 'zh_CN',
         mod_id = mod_id,
         set_key = set_key,
         card_key = card_key,
@@ -1833,8 +1691,7 @@ function TEO_request_ai_translation(source_payload, mod_id, set_key, card_key, p
         has_name = has_name,
         has_text = has_text,
         preserve_structure = preserve_structure,
-        expected_shape = expected_shape or
-            (preserve_structure and (type(source_payload) == 'table' and source_payload or nil) or nil),
+        expected_shape = expected_shape or source_payload,
     })
     return true
 end

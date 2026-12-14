@@ -52,7 +52,7 @@ try {
         # 跳过开发缓存、备份和缺失报告目录及其内容
         $RelativePath = $_.FullName.Substring($Source.FullName.Length).TrimStart([char[]]"\/")
         $NormalizedRelativePath = $RelativePath -replace '/', '\'
-        $ExcludedRelativeRoots = @('impl\upstream', 'impl\backup', 'impl\todo')
+        $ExcludedRelativeRoots = @('impl\upstream', 'impl\backup', 'impl\todo', 'tools', 'tests')
         $IsExcludedRelativePath = $false
         foreach ($Root in $ExcludedRelativeRoots) {
             if ($NormalizedRelativePath -ieq $Root -or $NormalizedRelativePath -ilike ($Root + '\*')) {
@@ -84,7 +84,7 @@ try {
         }
     }
 
-    Write-Log "✅ 复制完成（已排除 Libs、smods、game、.venv、.git、.idea、.reasonix、.agents、workbuddy、impl/upstream、impl/backup、impl/todo、release.ps1 和 copy_log.txt）"
+    Write-Log "✅ 复制完成（已排除 Libs、smods、game、.venv、.git、.idea、.reasonix、.agents、workbuddy、impl/upstream、impl/backup、impl/todo、tools、tests、release.ps1 和 copy_log.txt）"
 }
 catch {
     Write-Log "❌ 复制失败: $($_.Exception.Message)"

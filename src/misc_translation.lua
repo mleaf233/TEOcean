@@ -42,6 +42,12 @@ local function path_key(path)
     return table.concat(parts, '\1')
 end
 
+-- *_parsed 是引擎生成的渲染数据，不是新的待译条目（旧缓存也可能含有它）。
+local function is_misc_path(path)
+    return type(path) == 'table' and path[1] == 'misc' and type(path[2]) == 'string'
+        and not path[2]:match('_parsed$') and path[3] ~= nil
+end
+
 local function get_target_mod(mod_id)
     for _, m in ipairs(SMODS.mod_list or {}) do
         if m.id == mod_id then return m end
@@ -56,22 +62,21 @@ local function cache_file(mod_id)
 end
 
 local function load_cache(mod_id)
-    if MISC_CACHE[mod_id] then return MISC_CACHE[mod_id] end
-
-    local store = { list = {}, index = {} }
     local path = cache_file(mod_id)
+    if MISC_CACHE[mod_id] and MISC_CACHE[mod_id].path == path then return MISC_CACHE[mod_id] end
+    local store = { list = {}, index = {}, path = path }
 
     if path and NFS.getInfo(path) and TEO_read_loc_file then
         local ok, loaded = pcall(TEO_read_loc_file, path)
         if ok and type(loaded) == 'table' then
             for _, item in ipairs(loaded) do
-                if type(item) == 'table' and type(item.path) == 'table' and type(item.text) == 'string' then
+                if type(item) == 'table' and is_misc_path(item.path) and type(item.text) == 'string' then
                     store.list[#store.list + 1] = {
                         path = copy_path(item.path),
                         text = item.text,
                         src = type(item.src) == 'string' and item.src or nil
                     }
-                    store.index[path_key(item.path)] = true
+                    store.index[path_key(item.path)] = #store.list
                 end
             end
         end
@@ -84,6 +89,8 @@ end
 local function save_cache(mod_id)
     local path = cache_file(mod_id)
     if not path or not TEO or not TEO.path then return false end
+    local store = MISC_CACHE[mod_id]
+    if not store or store.path ~= path then return false end
 
     local dir = TEO.path .. 'impl/ai/' .. mod_id .. '/'
     local root = TEO.path .. 'impl/ai/'
@@ -94,9 +101,7 @@ local function save_cache(mod_id)
         TEO_fs_call(NFS.createDirectory, dir)
     end
 
-    local store = MISC_CACHE[mod_id]
-    local payload = store and store.list or {}
-    local body = TEO_table_to_lua and TEO_table_to_lua(payload, '') or '{}'
+    local body = TEO_table_to_lua(store.list, '')
     local ok = TEO_fs_call(NFS.write, path, 'return ' .. body .. '\n')
     return ok == true
 end
@@ -115,7 +120,7 @@ local function collect_strings(node, path, out)
     if #out >= MISC_MAX_ENTRIES then return end
 
     if type(node) == 'string' then
-        if node ~= '' then
+        if node ~= '' and is_misc_path(path) then
             out[#out + 1] = { path = copy_path(path), text = node }
         end
         return
@@ -124,7 +129,7 @@ local function collect_strings(node, path, out)
     if type(node) ~= 'table' then return end
 
     for k, v in pairs(node) do
-        if type(k) == 'string' or type(k) == 'number' then
+        if type(k) == 'number' or (type(k) == 'string' and not (#path == 1 and k:match('_parsed$'))) then
             path[#path + 1] = k
             collect_strings(v, path, out)
             path[#path] = nil
@@ -156,17 +161,43 @@ local function looks_untranslated(text)
     return text:find('%a') ~= nil
 end
 
+-- 与 init_localization 保持一致，只重建被修改的条目，不重跑所有模组的初始化。
+local function sync_parsed_misc(path)
+    local category, key = path[2], path[3]
+    local loc = G.localization
+    local owner
+    if category == 'v_dictionary' or category == 'v_text' then
+        owner = loc.misc
+    elseif category == 'tutorial' or category == 'quips' then
+        owner = loc
+    else
+        return
+    end
+    local value = loc.misc[category][key]
+    local field = category .. '_parsed'
+    owner[field] = owner[field] or {}
+    if type(value) == 'string' then
+        owner[field][key] = loc_parse_string(value)
+    else
+        local parsed = {}
+        if category ~= 'v_text' then parsed.multi_line = true end
+        for i, line in ipairs(value) do parsed[i] = TEO_parse_loc_line(line) end
+        owner[field][key] = parsed
+    end
+end
+
 local function set_runtime_value(path, value)
-    if not G or not G.localization then return false end
+    if not G or not G.localization or not is_misc_path(path) then return false end
     local node = G.localization
     for i = 1, #path - 1 do
         local key = path[i]
-        if type(node[key]) ~= 'table' then
-            node[key] = {}
-        end
+        if node[key] == nil then node[key] = {} end
+        if type(node[key]) ~= 'table' then return false end
         node = node[key]
     end
+    if type(node[path[#path]]) == 'table' then return false end
     node[path[#path]] = value
+    sync_parsed_misc(path)
     return true
 end
 
@@ -175,9 +206,9 @@ local function apply_cached(mod_id)
     local applied = 0
     for i = 1, #store.list do
         local item = store.list[i]
-        if get_runtime_value(item.path) ~= item.text then
-            set_runtime_value(item.path, item.text)
-            applied = applied + 1
+        local current = get_runtime_value(item.path)
+        if current == item.text or current == nil or current == item.src then
+            if set_runtime_value(item.path, item.text) and current ~= item.text then applied = applied + 1 end
         end
     end
     return applied
@@ -209,8 +240,9 @@ end
 local function build_pending(mod_id)
     local store = load_cache(mod_id)
     local seen = {}
-    for key in pairs(store.index) do
-        seen[key] = true
+    for key, index in pairs(store.index) do
+        local cached = store.list[index]
+        if get_runtime_value(cached.path) == cached.text then seen[key] = true end
     end
 
     local pending = {}
@@ -281,20 +313,27 @@ run_chunk = function()
     MISC_JOB.chunk_at = now()
 
     local mod_id = MISC_JOB.mod_id
+    local function is_current_chunk()
+        return MISC_JOB.running and MISC_JOB.entries == entries and MISC_JOB.cursor == from
+            and MISC_JOB.path == cache_file(mod_id)
+    end
     local started = TEO_request_text_batch and TEO_request_text_batch(texts, function(results)
-        if not MISC_JOB.running or MISC_JOB.mod_id ~= mod_id then return end
+        if not is_current_chunk() then return end
         local store = load_cache(mod_id)
         for i = from, to do
             local entry = entries[i]
             local translated = results[i - from + 1]
-            if type(translated) == 'string' and translated ~= '' then
-                set_runtime_value(entry.path, translated)
-                store.list[#store.list + 1] = {
+            local current = get_runtime_value(entry.path)
+            if type(translated) == 'string' and translated ~= '' and (current == nil or current == entry.text)
+                and set_runtime_value(entry.path, translated) then
+                local key = path_key(entry.path)
+                local index = store.index[key] or #store.list + 1
+                store.list[index] = {
                     path = copy_path(entry.path),
                     text = translated,
                     src = entry.text
                 }
-                store.index[path_key(entry.path)] = true
+                store.index[key] = index
                 MISC_JOB.done = MISC_JOB.done + 1
 
                 if TEO_remember_term and #entry.text <= 32 then
@@ -308,14 +347,14 @@ run_chunk = function()
         MISC_JOB.cursor = to + 1
         run_chunk()
     end, function(err)
-        if not MISC_JOB.running or MISC_JOB.mod_id ~= mod_id then return end
+        if not is_current_chunk() then return end
         MISC_JOB.failed = MISC_JOB.failed + (to - from + 1)
         MISC_JOB.last_error = tostring(err)
         MISC_JOB.cursor = to + 1
         run_chunk()
     end)
 
-    if not started then
+    if not started and is_current_chunk() then
         MISC_JOB.failed = MISC_JOB.failed + (to - from + 1)
         MISC_JOB.last_error = 'request not started'
         finish_job()
@@ -350,6 +389,7 @@ function TEO_misc_translate_mod(mod_id, force)
 
     MISC_JOB.running = true
     MISC_JOB.mod_id = mod_id
+    MISC_JOB.path = cache_file(mod_id)
     MISC_JOB.entries = pending
     MISC_JOB.cursor = 1
     MISC_JOB.total = #pending
@@ -393,7 +433,7 @@ function TEO_misc_clear_cache(mod_id)
     if store then
         for i = 1, #store.list do
             local item = store.list[i]
-            if item.src then
+            if item.src and get_runtime_value(item.path) == item.text then
                 set_runtime_value(item.path, item.src)
             end
         end
@@ -416,9 +456,18 @@ end
 
 local last_active_mod = nil
 local last_active_at = 0
+local last_language
 
 function TEO_misc_poll_active_mod(dt)
     if not G then return end
+    local language = TEO_get_cur_language() or 'zh_CN'
+    if language ~= last_language then
+        last_language, last_active_mod, last_active_at = language, nil, 0
+        if MISC_JOB.running and MISC_JOB.path ~= cache_file(MISC_JOB.mod_id) then
+            MISC_JOB.running, MISC_JOB.entries, MISC_JOB.next_mod = false, nil, nil
+            MISC_JOB.finished_at = now()
+        end
+    end
 
     if MISC_JOB.running and MISC_JOB.chunk_at and (now() - MISC_JOB.chunk_at) > MISC_CHUNK_TIMEOUT then
         MISC_JOB.failed = MISC_JOB.failed + math.max(0, MISC_JOB.total - MISC_JOB.done - MISC_JOB.failed)
